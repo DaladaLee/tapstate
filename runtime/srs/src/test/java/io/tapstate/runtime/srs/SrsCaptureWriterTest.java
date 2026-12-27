@@ -705,6 +705,54 @@ class SrsCaptureWriterTest {
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started)).isLessThan(5);
         assertThat(f.log.rows).isEmpty();
     }
+    @Test void finishingWritesTheBatchStillQueuedForTheAppendRatherThanFencingIt() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
+                var finisher = Executors.newSingleThreadExecutor()) {
+            java.util.concurrent.Future<?> finishing;
+            // The append waits for the writer monitor while finishing starts, so only finishing's own order decides.
+            synchronized (writer) {
+                f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("queued")));
+                finishing = finisher.submit(writer::finishCheckpointing);
+                Thread.sleep(200);
+            }
+            finishing.get(10, TimeUnit.SECONDS);
+            assertThat(f.saved.getLast().position().token()).isEqualTo("queued");
+            assertThat(health.failure()).isEmpty();
+        }
+    }
+    @Test void finishingWaitsForTheBatchInFlightAndRaisesItsFailureNotTheFence() throws Exception {
+        var f = new Fixture(); var writer = f.writer(true); var health = new CaptureHealth(); var delivering = new AtomicReference<CaptureListener>();
+        var writing = new CountDownLatch(1); var release = new CountDownLatch(1);
+        try (var source = writer.start(f.port(writer, delivering, true), f.config(), CaptureStart.present(), health);
+                var finisher = Executors.newSingleThreadExecutor()) {
+            delivering.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("pending")));
+            f.onAppendGuard = () -> { writing.countDown(); await(release); };
+            f.delivered.get().onBatch(List.of(Envelope.ddl(2, "quiet", Map.of("origin", "alter table"))), Optional.of(new SourcePosition("unsafe")));
+            await(writing);
+            var finishing = finisher.submit(writer::finishCheckpointing);
+            Thread.sleep(200);
+            assertThat(finishing).isNotDone();
+            release.countDown();
+            var failure = catchThrowableOfType(ExecutionException.class, () -> finishing.get(10, TimeUnit.SECONDS)).getCause();
+            code(failure, IoError.SRS_MODEL_UNAVAILABLE);
+            assertThat(health.failure()).containsSame(failure);
+        }
+    }
+    @Test void theObservationSeesAFailedAppendAtOnceWithItsRealCause() throws Exception {
+        var f = new Fixture(); f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var observer = new RecordingCaptureObservation();
+        var config = f.config().at(new io.tapstate.core.model.PipelineNode("flow", "input"));
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member, observer)) {
+            var tail = unit.startTail(SCOPE, f.opened, FENCE, config, CaptureStart.present(),
+                    writer -> f.port(writer, new AtomicReference<>(), true), () -> {});
+            f.delivered.get().onBatch(List.of(Envelope.ddl(1, "quiet", Map.of("origin", "alter table"))), Optional.of(new SourcePosition("unsafe")));
+            var recorded = await(() -> tail.health().failure().orElse(null));
+            code(recorded, IoError.SRS_MODEL_UNAVAILABLE);
+            assertThat(observer.failures).containsExactly(recorded);
+            tail.close();
+        }
+    }
     @Test void concurrentHandOffsWriteEveryBatchOneAtATime() throws Exception {
         var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
         try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);

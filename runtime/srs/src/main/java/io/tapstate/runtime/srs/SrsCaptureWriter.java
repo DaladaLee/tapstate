@@ -59,6 +59,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Runnable guard;
     private final boolean positionEditsRestricted;
     private final AtomicBoolean closed = new AtomicBoolean();
+    // Counted down by close(): an append it fences is the closer's to report, as a source asked to close reports nothing.
+    private final java.util.concurrent.CountDownLatch stopping = new java.util.concurrent.CountDownLatch(1);
+    // The last failure of the owner's guard: an owner fences its capture mostly to stop it.
+    private volatile Throwable ownerFence;
     /** As long as the source's own stop waits for its stream to end. */
     private static final long STOP_NANOS = TimeUnit.SECONDS.toNanos(7);
     private static final CompletableFuture<Throwable> APPENDED = CompletableFuture.completedFuture(null);
@@ -334,10 +338,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 }
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) { append(events, position); }
             });
-            var handing = handingOff(recorded);
-            Subscription source = observation.start(handing, listener -> {
-                var cdc = port.cdc(config, start, listener, this::beforeRead);
-                failureReport.complete(failure -> report(handing, cdc, failure));
+            Subscription source = observation.start(recorded, observed -> {
+                var handing = handingOff((CaptureStartedListener) observed);
+                var cdc = port.cdc(config, start, handing, this::beforeRead);
+                failureReport.complete(failure -> report(handing, recorded, cdc, failure));
                 return cdc;
             });
             sourceHandles.add(source);
@@ -436,28 +440,28 @@ public final class SrsCaptureWriter implements AutoCloseable {
 
     /**
      * Hands each source batch to the append thread once the previous one is written, so the source reads the next
-     * batch while this one is written down: one batch in flight, in order. The batch passes the capture health on the
-     * append thread, so a position counts as received only once it is durable.
+     * batch while this one is written down: one batch in flight, in order. The batch passes the observation and the
+     * capture health on the append thread, so a position counts as received only once it is durable.
      */
-    private CaptureStartedListener handingOff(CaptureStartedListener recorded) {
+    private CaptureStartedListener handingOff(CaptureStartedListener observed) {
         return new CaptureStartedListener() {
             // A stream fails at most once: the source's report of an append failure already reported here is dropped.
             private final AtomicBoolean failed = new AtomicBoolean();
-            @Override public void onStart(SourcePosition position) { recorded.onStart(position); }
+            @Override public void onStart(SourcePosition position) { observed.onStart(position); }
             @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
-                try { handOff(recorded, events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+                try { handOff(observed, events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
             }
-            @Override public void onError(Throwable error) { if (failed.compareAndSet(false, true)) recorded.onError(error); }
+            @Override public void onError(Throwable error) { if (failed.compareAndSet(false, true)) observed.onError(error); }
             @Override public void onError(Throwable error, Map<String, Object> diagnostic) {
-                if (failed.compareAndSet(false, true)) recorded.onError(error, diagnostic);
+                if (failed.compareAndSet(false, true)) observed.onError(error, diagnostic);
             }
-            @Override public void onFailure(io.tapstate.core.common.FailureFact failure) { if (failed.compareAndSet(false, true)) recorded.onFailure(failure); }
-            @Override public void onAcknowledged(SourcePosition position) { recorded.onAcknowledged(position); }
-            @Override public void onAcknowledgeFailed(Throwable failure) { recorded.onAcknowledgeFailed(failure); }
+            @Override public void onFailure(io.tapstate.core.common.FailureFact failure) { if (failed.compareAndSet(false, true)) observed.onFailure(failure); }
+            @Override public void onAcknowledged(SourcePosition position) { observed.onAcknowledged(position); }
+            @Override public void onAcknowledgeFailed(Throwable failure) { observed.onAcknowledgeFailed(failure); }
         };
     }
 
-    private void handOff(CaptureListener recorded, List<Envelope> events, Optional<SourcePosition> position) {
+    private void handOff(CaptureListener observed, List<Envelope> events, Optional<SourcePosition> position) {
         synchronized (handOffs) {
             awaitHandedOff();
             requireActive();
@@ -465,7 +469,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             var appended = new CompletableFuture<Throwable>();
             // Published before it can run, so a stop always waits for the append that may write.
             inFlight = appended;
-            try { appender.execute(() -> appendNow(recorded, batch, position, appended)); }
+            try { appender.execute(() -> appendNow(observed, batch, position, appended)); }
             catch (RuntimeException | Error unstarted) {
                 appended.complete(null);
                 if (unstarted instanceof RejectedExecutionException) throw fenced();
@@ -491,38 +495,65 @@ public final class SrsCaptureWriter implements AutoCloseable {
         if (failed == null) return;
         inFlight = APPENDED;
         if (failed instanceof Error error) throw error;
-        throw (RuntimeException) failed;
+        if (failed instanceof RuntimeException runtime) throw runtime;
+        throw new IllegalStateException(failed);
     }
 
-    private void appendNow(CaptureListener recorded, List<Envelope> batch, Optional<SourcePosition> position,
+    private void appendNow(CaptureListener observed, List<Envelope> batch, Optional<SourcePosition> position,
             CompletableFuture<Throwable> appended) {
         Throwable failed = null;
-        // Under the writer monitor, so no checkpoint flush or finishing close can fence it before it is recorded.
-        synchronized (this) {
-            try { recorded.onBatch(batch, position); }
-            catch (RuntimeException | Error failure) {
-                failed = failure;
-                // A writer already closed failed because of that close, which its closer reports if it must.
-                if (!closed.get()) failureReport.thenAccept(report -> report.accept(failure));
-                close();
+        boolean fencedByOwner = false;
+        try {
+            // Recorded under the writer monitor and before the writer closes, so nothing it fences is recorded first.
+            synchronized (this) {
+                try { observed.onBatch(batch, position); }
+                catch (Throwable failure) {
+                    failed = failure;
+                    fencedByOwner = failure == ownerFence;
+                    if (!fencedByOwner) reportUnlessStopped(failure);
+                }
             }
+            // The stop an owner fence announces decides, as a closing source's own does, within the stop's bound.
+            if (fencedByOwner && !stopRequested(STOP_NANOS)) reportUnlessStopped(failed);
+        } finally {
+            if (failed != null) end();
+            appended.complete(failed);
         }
-        appended.complete(failed);
     }
 
-    /** Reports a failed append the way the source reports a failed callback, and logs it as the source would. */
-    private static void report(CaptureListener handing, Subscription source, Throwable failure) {
-        io.tapstate.core.common.FailureFact fact;
+    private void reportUnlessStopped(Throwable failure) {
+        if (stopRequested(0) && !(failure instanceof VirtualMachineError)) return;
+        failureReport.thenAccept(report -> report.accept(failure));
+    }
+
+    private boolean stopRequested(long waitNanos) {
         try {
-            fact = source.failureFact(failure);
-        } catch (RuntimeException | Error uncoded) {
-            if (uncoded != failure) failure.addSuppressed(uncoded);
-            fact = new io.tapstate.core.common.FailureFact(failure);
+            return stopping.await(waitNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return stopping.getCount() == 0;
         }
-        var cause = fact.cause();
+    }
+
+    /**
+     * Reports a failed append through the listener the source reports to, the way the source reports a failed
+     * callback, and logs it as the source would; failing that, it is recorded in the capture health as it is.
+     */
+    private static void report(CaptureListener handing, CaptureListener recorded, Subscription source, Throwable failure) {
+        try {
+            var fact = source.failureFact(failure);
+            log(fact.cause());
+            handing.onFailure(fact);
+        } catch (RuntimeException | Error unreported) {
+            if (unreported != failure) failure.addSuppressed(unreported);
+            log(failure);
+            recorded.onFailure(new io.tapstate.core.common.FailureFact(failure));
+        }
+    }
+
+    private static void log(Throwable cause) {
         LOG.log(System.Logger.Level.WARNING, () -> "SRS capture append stopped on a failure ["
                 + (cause instanceof TapstateException coded ? coded.code().code() : cause.getClass().getName()) + "]", cause);
-        handing.onFailure(fact);
     }
 
     /** A stop returns once no append can write any more, or reports the capture still ending at its deadline. */
@@ -609,9 +640,15 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
     }
 
-    synchronized void finishCheckpointing() {
-        flushCheckpoint();
-        close();
+    void finishCheckpointing() {
+        synchronized (handOffs) {
+            // The batch in flight ends first, so finishing raises its failure, never the fence it would leave behind.
+            awaitHandedOff();
+            synchronized (this) {
+                flushCheckpoint();
+                end();
+            }
+        }
     }
 
     private void ready() {
@@ -620,7 +657,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
     private void requireActive() {
         if (closed.get()) throw fenced();
-        guard.run();
+        try { guard.run(); } catch (RuntimeException | Error fenced) { ownerFence = fenced; throw fenced; }
     }
     private static TapstateException fenced() {
         return new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
@@ -633,6 +670,11 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 Map.of("chain", opened.miningChainId(), "table", table, "version", "0"), null);
     }
     @Override public void close() {
+        stopping.countDown();
+        end();
+    }
+    /** Closes the writer without stopping its capture: what it then fences is still the capture's failure. */
+    private void end() {
         closed.set(true);
         appender.shutdown();
         var probe = capabilityProbe.getAndSet(null);
