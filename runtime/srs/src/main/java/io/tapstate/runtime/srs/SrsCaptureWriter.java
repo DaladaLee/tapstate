@@ -69,8 +69,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final ExecutorService appender = Executors.newSingleThreadExecutor(
             task -> Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").unstarted(task));
     private final Object handOffs = new Object();
-    // The last batch handed to the append thread; it completes with that append's failure, or null.
+    // The last two batches handed to the append thread, oldest first; each completes with its append's failure, or null.
     private volatile CompletableFuture<Throwable> inFlight = APPENDED;
+    private volatile CompletableFuture<Throwable> queued = APPENDED;
     // Records a failed append in the capture health the way the source records a failed callback.
     private final CompletableFuture<Consumer<Throwable>> failureReport = new CompletableFuture<>();
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -439,9 +440,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     /**
-     * Hands each source batch to the append thread once the previous one is written, so the source reads the next
-     * batch while this one is written down: one batch in flight, in order. The batch passes the observation and the
-     * capture health on the append thread, so a position counts as received only once it is durable.
+     * Hands each source batch to the append thread once the one before the previous is written, so the source keeps
+     * reading while a batch is written and the next one waits: at most two batches handed off, appended in order. The
+     * batch passes the observation and the capture health on the append thread, so a position counts as received only
+     * once it is durable.
      */
     private CaptureStartedListener handingOff(CaptureStartedListener observed) {
         return new CaptureStartedListener() {
@@ -463,12 +465,15 @@ public final class SrsCaptureWriter implements AutoCloseable {
 
     private void handOff(CaptureListener observed, List<Envelope> events, Optional<SourcePosition> position) {
         synchronized (handOffs) {
-            awaitHandedOff();
+            raise(inFlight);
+            // A failure already met is raised now rather than after one more batch.
+            if (queued.isDone()) raise(queued);
             requireActive();
             var batch = List.copyOf(events);
             var appended = new CompletableFuture<Throwable>();
             // Published before it can run, so a stop always waits for the append that may write.
-            inFlight = appended;
+            inFlight = queued;
+            queued = appended;
             try { appender.execute(() -> appendNow(observed, batch, position, appended)); }
             catch (RuntimeException | Error unstarted) {
                 appended.complete(null);
@@ -479,13 +484,18 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     /**
-     * Waits for the batch in flight and raises its failure once, so the source stops the way it would have; the append
-     * thread has already recorded it.
+     * Waits for the batches handed off and raises the first failure once, so the source stops the way it would have;
+     * the append thread has already recorded it.
      */
     void awaitHandedOff() {
+        raise(inFlight);
+        raise(queued);
+    }
+
+    private void raise(CompletableFuture<Throwable> handedOff) {
         Throwable failed;
         try {
-            failed = inFlight.get();
+            failed = handedOff.get();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new CancellationException("the SRS capture hand-off was interrupted");
@@ -494,6 +504,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
         if (failed == null) return;
         inFlight = APPENDED;
+        queued = APPENDED;
         if (failed instanceof Error error) throw error;
         if (failed instanceof RuntimeException runtime) throw runtime;
         throw new IllegalStateException(failed);
@@ -503,6 +514,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
             CompletableFuture<Throwable> appended) {
         Throwable failed = null;
         boolean fencedByOwner = false;
+        // A batch queued behind a failed append or a stop is not written: its position was never received.
+        if (closed.get()) { appended.complete(null); return; }
         try {
             // Recorded under the writer monitor and before the writer closes, so nothing it fences is recorded first.
             synchronized (this) {
@@ -559,7 +572,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
     /** A stop returns once no append can write any more, or reports the capture still ending at its deadline. */
     private void awaitStopped(long deadline) {
         try {
-            inFlight.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            // The append thread runs the batches in order, so the last one handed off ends last.
+            queued.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException | InterruptedException waiting) {
             if (waiting instanceof InterruptedException) Thread.currentThread().interrupt();
             throw new TapstateException(CaptureError.STILL_ENDING, Map.of("captureId", fence.key().resourceId()), waiting);
