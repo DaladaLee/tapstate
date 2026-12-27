@@ -52,6 +52,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Runnable guard;
     private final boolean positionEditsRestricted;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final java.util.concurrent.ExecutorService appender = java.util.concurrent.Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").factory());
+    private volatile java.util.concurrent.Future<Void> inFlight;
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
     private final Map<String, SrsModel> published = new LinkedHashMap<>();
@@ -273,7 +276,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                     try { began(position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
-                    try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+                    try { handOff(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
             }), listener -> port.cdc(config, start, listener, this::beforeRead));
             sourceHandles.add(source);
@@ -365,6 +368,36 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
     }
 
+    /**
+     * Writes a source batch on the append thread and returns once the previous batch is written, so the source reads
+     * the next batch while this one is written down. At most one batch is in flight; its failure closes the writer and
+     * surfaces on the next hand-off, and checkpointing waits for it.
+     */
+    private void handOff(List<Envelope> events, Optional<SourcePosition> position) {
+        awaitInFlight();
+        requireActive();
+        var batch = List.copyOf(events);
+        inFlight = appender.submit(() -> {
+            try { append(batch, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+            return null;
+        });
+    }
+
+    private void awaitInFlight() {
+        var previous = inFlight;
+        if (previous == null) return;
+        try {
+            previous.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("the SRS capture hand-off was interrupted");
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failed.getCause() instanceof Error error) throw error;
+            throw new IllegalStateException(failed.getCause());
+        }
+    }
+
     private synchronized void append(List<Envelope> events, Optional<SourcePosition> position) {
         ready();
         Map<String, List<SrsItem>> selected = new LinkedHashMap<>();
@@ -437,9 +470,13 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
     }
 
-    synchronized void finishCheckpointing() {
-        flushCheckpoint();
-        close();
+    void finishCheckpointing() {
+        try { awaitInFlight(); } finally {
+            synchronized (this) {
+                flushCheckpoint();
+                close();
+            }
+        }
     }
 
     private void ready() {
@@ -459,6 +496,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
     @Override public void close() {
         closed.set(true);
+        appender.shutdown();
         var probe = capabilityProbe.getAndSet(null);
         if (probe != null) probe.cancel(true);
     }
