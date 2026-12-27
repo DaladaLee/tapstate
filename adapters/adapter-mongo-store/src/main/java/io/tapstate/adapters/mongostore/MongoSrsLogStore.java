@@ -80,7 +80,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
     private static final String TRIMMED_THROUGH = "trimmedThrough";
     private static final String MAX_TRIMMED_EVENT_TIME = "maxTrimmedEventTime";
     private static final String TRIMMED_TIME_COMPLETE = "trimmedTimeComplete";
-    private static final int TRIM_BATCH_SIZE = 512;
+    // Diagnostic knob: events retired per trim transaction; the default keeps 512.
+    private static final int TRIM_BATCH_SIZE = Integer.getInteger("tapstate.diag.srsTrimBatchSize", 512);
     private static final int DAILY_RETENTION_DAYS = 30;
     private static final long DAILY_COVERAGE = Long.MIN_VALUE;
     private static final String BOUNDS_PREFIX = "srs-log-bounds:";
@@ -681,6 +682,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
     @Override
     public void trim(String ring, long throughSeq, WorkloadClaimFence originalCaptureFence) {
         Objects.requireNonNull(ring, "ring");
+        // Diagnostic knob: skip retention trims entirely to measure their cost on appends.
+        if (Boolean.getBoolean("tapstate.diag.srsTrimOff")) return;
         if (originalCaptureFence == null || originalCaptureFence.key().type() != WorkloadClaimType.CAPTURE) {
             throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
         }
