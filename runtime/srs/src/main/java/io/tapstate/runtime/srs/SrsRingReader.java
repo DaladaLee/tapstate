@@ -378,22 +378,31 @@ public final class SrsRingReader {
                     emitted++;
                 }
             } else {
-                SrsItem item;
+                // The head moves with every append. A ring read below it would load each record from the log
+                // on the ring's partition thread, the thread the appends run on, so a moved head sends the
+                // reader to the durable batch read above instead.
+                if (log != null && sequence < (head = ring.headSequence())) continue;
+                int size = (int) Math.min((long) max - emitted, tail - sequence + 1L);
+                java.util.List<SrsItem> items;
                 try {
-                    item = ring.readOne(sequence);
+                    // One partition operation for the run instead of one per record: each waits behind the
+                    // append the partition thread is running.
+                    items = ring.readMany(sequence, size);
                 } catch (StaleSequenceException missing) {
                     if (log == null) {
                         throw missing;
                     }
                     throw gap(sequence, "the hot ring lost the required record and the durable log could not serve it");
                 }
-                if (log != null && (item == null || item.epoch() < 1L)) {
-                    throw gap(sequence, item == null ? "the required ring record is missing"
-                            : "the retained record has no verified original capture generation");
+                for (SrsItem item : items) {
+                    if (log != null && (item == null || item.epoch() < 1L)) {
+                        throw gap(sequence, item == null ? "the required ring record is missing"
+                                : "the retained record has no verified original capture generation");
+                    }
+                    out.accept(item, sequence);
+                    sequence++;
+                    emitted++;
                 }
-                out.accept(item, sequence);
-                sequence++;
-                emitted++;
             }
         }
         return emitted;
