@@ -2835,7 +2835,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         long now = System.nanoTime();
         if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
         nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
-        boolean admittedAll = true;
         try {
             active();
             var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
@@ -2852,25 +2851,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             for (var source : enabled) {
                 try {
                     var schema = SourceDiscovery.matched(configured.schemas().get(source.id()), source);
-                    if (schema == null && source.tables() == null) {
-                        admittedAll = false;
-                        continue;
-                    }
+                    if (schema == null && source.tables() == null) continue;
                     admitSourceLog(source, SourceCaptureResolution.of(source, schema));
                 } catch (RuntimeException unavailable) {
-                    admittedAll = false;
-                    LOG.info("Could not reconcile shared logging for Source {} yet: {}", source.id(), unavailable.toString());
                     LOG.debug("Could not reconcile shared logging for Source {}", source.id(), unavailable);
                 }
             }
-            // A Source that could not be admitted yet, typically while this node's session is still being
-            // established right after start, is tried again on the next tick rather than a full period later.
-            if (!admittedAll) nextSourceReconcile = now + Duration.ofSeconds(1).toNanos();
-            LOG.info("SRS Source reconcile: {} enabled, all admitted {}", enabled.size(), admittedAll);
             pruneStoppedLogs(now);
         } catch (RuntimeException unavailable) {
-            nextSourceReconcile = now + Duration.ofSeconds(1).toNanos();
-            LOG.info("Could not read enabled SRS Sources yet: {}", unavailable.toString());
             LOG.debug("Could not read enabled SRS Sources", unavailable);
         }
     }
