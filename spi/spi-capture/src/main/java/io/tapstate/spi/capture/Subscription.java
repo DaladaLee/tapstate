@@ -49,6 +49,14 @@ public interface Subscription extends AutoCloseable {
     default void acknowledge(SourcePosition durable) {
     }
 
+    /**
+     * The failure this stream would report through its listener had the listener's callback thrown {@code failure}:
+     * the same coded form and diagnostic, for a listener that finishes a callback's work on another thread.
+     */
+    default io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
+        return new io.tapstate.core.common.FailureFact(failure);
+    }
+
     /** Stops the capture and releases the source. Idempotent. */
     @Override
     void close();
