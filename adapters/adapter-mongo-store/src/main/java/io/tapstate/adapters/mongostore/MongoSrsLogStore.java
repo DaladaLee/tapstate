@@ -454,8 +454,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
     /**
      * Writes the batch's events in the append transaction. When the snapshot holds none of the batch's sequences, every
      * statement would be an upsert that inserts, so the events are inserted directly, which is cheaper per event on the
-     * server; a concurrent writer of the same sequences conflicts and the transaction retries. Otherwise the literal
-     * replacement upserts tell new, identical and replaced events apart.
+     * server. A concurrent writer of the same sequences makes the insert fail with a write conflict, which the
+     * transaction retries, or with a duplicate key error, which fails the append. Otherwise the literal replacement
+     * upserts tell new, identical and replaced events apart.
      */
     private EventWrites writeEvents(ClientSession session, String ring, long firstSeq, long lastSeq,
             List<WriteModel<Document>> writes, List<Document> documents) {
