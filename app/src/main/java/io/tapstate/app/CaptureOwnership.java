@@ -73,6 +73,11 @@ final class CaptureOwnership {
         this.fenced = true;
     }
 
+    /** Whether a denied acquisition may yet be granted once this member is admitted, rather than being held elsewhere. */
+    boolean admissionPending() {
+        return fenced && (membership.committed() == null || !membership.businessEligible());
+    }
+
     Permit acquire(CaptureId captureId) { return acquire(captureId,false); }
     Permit acquireInitial(CaptureId captureId) { return acquire(captureId,true); }
     private Permit acquire(CaptureId captureId,boolean initial) {
