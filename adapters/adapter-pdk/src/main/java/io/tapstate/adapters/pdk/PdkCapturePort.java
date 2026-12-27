@@ -94,7 +94,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         return MongoUpdateEvidence.originalArtifact(connector, artifactHash);
     }
 
-    private static final int BATCH_SIZE = 1000;
+    // Diagnostic knob: events per capture batch; the default keeps 1000.
+    private static final int BATCH_SIZE = Integer.getInteger("tapstate.diag.captureBatchSize", 1000);
     private static final int SAMPLE_SIZE = 10;
     private static final long SHUTDOWN_JOIN_MILLIS = 2000;
     private static final long CDC_SHUTDOWN_GRACE_MILLIS = 5000;
