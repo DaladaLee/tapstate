@@ -52,8 +52,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Runnable guard;
     private final boolean positionEditsRestricted;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile Thread appendThread;
     private final java.util.concurrent.ExecutorService appender = java.util.concurrent.Executors.newSingleThreadExecutor(
-            Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").factory());
+            task -> appendThread = Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").unstarted(task));
     private volatile java.util.concurrent.Future<Void> inFlight;
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
@@ -476,6 +477,23 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 flushCheckpoint();
                 close();
             }
+            awaitInFlightQuietly();
+        }
+    }
+
+    /**
+     * Waits for the batch in flight, whatever its outcome, so no ring write lands after the writer stopped. Not on the
+     * append thread itself, and not under this writer's monitor, which the append needs.
+     */
+    private void awaitInFlightQuietly() {
+        var previous = inFlight;
+        if (previous == null || Thread.currentThread() == appendThread || Thread.holdsLock(this)) return;
+        try {
+            previous.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | CancellationException ignored) {
+            // Its failure already closed the writer and is reported by the hand-off that waits for it.
         }
     }
 
@@ -499,5 +517,6 @@ public final class SrsCaptureWriter implements AutoCloseable {
         appender.shutdown();
         var probe = capabilityProbe.getAndSet(null);
         if (probe != null) probe.cancel(true);
+        awaitInFlightQuietly();
     }
 }
