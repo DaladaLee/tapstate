@@ -29,8 +29,6 @@ public final class SrsRingbuffer {
     private static final String NAME_PREFIX = "srs.";
     /** The most items one ring read returns (Hazelcast's read-many limit). */
     private static final int MAX_READ = 1000;
-    /** How long a run read waits: every sequence it asks for is at or before the tail, so it never has to wait. */
-    private static final long READ_TIMEOUT_SECONDS = 30;
 
     private final Ringbuffer<SrsItem> ringbuffer;
 
@@ -121,16 +119,12 @@ public final class SrsRingbuffer {
     /**
      * Reads up to {@code count} changes from {@code seq} in one partition operation, never more than the ring
      * returns in one read. The ring moves a start below its head or past its tail instead of refusing it, so the
-     * caller checks each returned sequence. Waits at most {@link #READ_TIMEOUT_SECONDS}.
+     * caller checks each returned sequence.
      */
     public com.hazelcast.ringbuffer.ReadResultSet<SrsItem> readMany(long seq, int count) {
         try {
-            return ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).toCompletableFuture()
-                    .orTimeout(READ_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS).join();
+            return ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).toCompletableFuture().join();
         } catch (CompletionException e) {
-            if (e.getCause() instanceof java.util.concurrent.TimeoutException) {
-                throw new IllegalStateException("no srs ring record arrived within " + READ_TIMEOUT_SECONDS + " s at seq " + seq, e);
-            }
             if (e.getCause() instanceof RuntimeException cause) throw translate(cause);
             throw e;
         } catch (RuntimeException raised) {
