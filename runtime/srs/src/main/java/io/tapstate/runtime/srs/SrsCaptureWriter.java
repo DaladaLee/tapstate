@@ -468,15 +468,20 @@ public final class SrsCaptureWriter implements AutoCloseable {
             raise(inFlight);
             // A failure already met is raised now rather than after one more batch.
             if (queued.isDone()) raise(queued);
-            requireActive();
+            // A writer closed or fenced under the batch still being written ends as that batch does, as with one batch in
+            // flight; the guard is asked without recording its fence, which is the append's to recognise.
+            try { if (closed.get()) throw fenced(); guard.run(); }
+            catch (RuntimeException | Error stopped) { raise(queued); throw stopped; }
             var batch = List.copyOf(events);
             var appended = new CompletableFuture<Throwable>();
+            var older = queued;
             // Published before it can run, so a stop always waits for the append that may write.
-            inFlight = queued;
+            inFlight = older;
             queued = appended;
             try { appender.execute(() -> appendNow(observed, batch, position, appended)); }
             catch (RuntimeException | Error unstarted) {
-                appended.complete(null);
+                // Never written, but a stop waiting on it must still wait for the older batch.
+                older.whenComplete((failed, impossible) -> appended.complete(null));
                 if (unstarted instanceof RejectedExecutionException) throw fenced();
                 throw unstarted;
             }

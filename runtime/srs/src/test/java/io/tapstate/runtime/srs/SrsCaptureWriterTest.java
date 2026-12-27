@@ -705,6 +705,67 @@ class SrsCaptureWriterTest {
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started)).isLessThan(5);
         assertThat(f.log.rows).isEmpty();
     }
+    @Test void aSecondBatchIsHandedOffWhileTheFirstIsWrittenAndBothAreWrittenInOrder() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var writing = new CountDownLatch(1); var release = new CountDownLatch(1);
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health)) {
+            f.onAppendGuard = () -> { writing.countDown(); await(release); };
+            f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("first")));
+            await(writing);
+            // Returns while the first batch is still being written.
+            f.delivered.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)), Optional.of(new SourcePosition("second")));
+            assertThat(f.log.rows).isEmpty();
+            f.onAppendGuard = () -> {}; release.countDown(); writer.awaitHandedOff();
+            assertThat(f.log.rows.get(f.ring("orders"))).hasSize(2);
+            assertThat(f.saved.getLast().position().token()).isEqualTo("second");
+        }
+    }
+    @Test void aStopWaitsForTheBatchBeingWrittenEvenWhenTheNextHandOffIsRejected() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var writing = new CountDownLatch(1); var release = new CountDownLatch(1);
+        var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
+        f.onAppendGuard = () -> { writing.countDown(); await(release); };
+        f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("held")));
+        await(writing);
+        // The appender shuts between the hand-off's guard and its submission, as a racing close leaves it.
+        var appender = SrsCaptureWriter.class.getDeclaredField("appender"); appender.setAccessible(true);
+        var running = (java.util.concurrent.ExecutorService) appender.get(writer);
+        appender.set(writer, java.util.concurrent.Executors.newSingleThreadExecutor());
+        ((java.util.concurrent.ExecutorService) appender.get(writer)).shutdown();
+        assertThatThrownBy(() -> f.delivered.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                Optional.of(new SourcePosition("rejected")))).satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+        try (var stopper = Executors.newSingleThreadExecutor()) {
+            var stopping = stopper.submit(() -> { source.close(); return null; });
+            Thread.sleep(200);
+            assertThat(stopping).isNotDone();
+            release.countDown();
+            stopping.get(10, TimeUnit.SECONDS);
+        }
+        running.shutdown();
+        assertThat(f.log.rows).isEmpty(); assertThat(health.failure()).isEmpty();
+    }
+    @Test void aFenceTheSourceMeetsWaitsForTheBatchBeingWritten() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var writing = new CountDownLatch(1); var release = new CountDownLatch(1); var fenced = new AtomicBoolean();
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
+                var delivering = Executors.newSingleThreadExecutor()) {
+            f.onAppendGuard = () -> { writing.countDown(); await(release); };
+            f.onGuard = () -> {
+                if (fenced.get() && !Thread.currentThread().getName().equals("tapstate-srs-capture-append"))
+                    throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            };
+            f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("first")));
+            await(writing);
+            fenced.set(true);
+            var next = delivering.submit(() -> { f.delivered.get().onBatch(List.of(), Optional.empty()); return null; });
+            Thread.sleep(200);
+            // As with one batch in flight, the source learns of the fence only once the batch in flight has ended.
+            assertThat(next).isNotDone();
+            f.onAppendGuard = () -> {}; release.countDown();
+            code(catchThrowableOfType(ExecutionException.class, () -> next.get(10, TimeUnit.SECONDS)).getCause(), IoError.CACHE_BUSINESS_FENCED);
+            assertThat(f.log.rows.get(f.ring("orders"))).hasSize(1);
+        }
+    }
     @Test void finishingWritesTheBatchStillQueuedForTheAppendRatherThanFencingIt() throws Exception {
         var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
         try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
