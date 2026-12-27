@@ -70,6 +70,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private NativeSrsReplicaCoordinator replicas;
     private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
+    private long nextSourceRetry;
     private long reconcileBackoff = Duration.ofSeconds(1).toNanos();
     private Set<String> retrySources = Set.of();
     private long nextStoppedPrune;
@@ -3035,14 +3036,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void reconcileSavedSources() {
         var configured = savedSources.get();
         long now = System.nanoTime();
-        if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
-        nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        // A full pass every 10 s; between them, a retry pass for the Sources the last pass did not admit.
+        boolean full = nextSourceReconcile == 0 || now - nextSourceReconcile >= 0;
+        boolean retry = !full && !retrySources.isEmpty() && now - nextSourceRetry >= 0;
+        if (configured == null || closed.get() || !full && !retry) return;
+        if (full) nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
         var unadmitted = new HashSet<String>();
+        boolean listed = false;
         try {
             active();
             var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
                     .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
             var enabledIds = enabled.stream().map(SourceResource::id).collect(java.util.stream.Collectors.toSet());
+            listed = true;
             sourceLogFailures.keySet().removeIf(id -> !enabledIds.contains(id));
             synchronized (this) {
                 for (var owner : owners.values()) {
@@ -3052,8 +3058,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 }
             }
             for (var source : enabled) {
-                // A retry ahead of the full period revisits only the Sources the previous pass did not admit.
-                if (!retrySources.isEmpty() && !retrySources.contains(source.id())) continue;
+                if (!full && !retrySources.contains(source.id())) continue;
                 try {
                     var schema = SourceDiscovery.matched(configured.schemas().get(source.id()), source);
                     if (schema == null && source.tables() == null) continue;
@@ -3068,13 +3073,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             LOG.debug("Could not read enabled SRS Sources", unavailable);
         }
         // Right after a start the capture permit is denied until the cluster membership is committed; such a
-        // Source is tried again after 1 s, then 2, 4 and 8 s, rather than a full period later.
+        // Source is tried again after 1 s, then 2, 4 and 8 s, rather than only on the next full pass.
+        if (!listed) return;
         if (!unadmitted.equals(retrySources)) LOG.info("Shared SRS Sources not admitted yet: {}", unadmitted);
         retrySources = unadmitted;
         if (unadmitted.isEmpty()) {
             reconcileBackoff = Duration.ofSeconds(1).toNanos();
         } else {
-            nextSourceReconcile = now + reconcileBackoff;
+            nextSourceRetry = now + reconcileBackoff;
             reconcileBackoff = Math.min(2 * reconcileBackoff, Duration.ofSeconds(10).toNanos());
         }
     }
