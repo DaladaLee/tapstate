@@ -29,6 +29,8 @@ public final class SrsRingbuffer {
     private static final String NAME_PREFIX = "srs.";
     /** The most items one ring read returns (Hazelcast's read-many limit). */
     private static final int MAX_READ = 1000;
+    /** How long a run read waits: every sequence it asks for is at or before the tail, so it never has to wait. */
+    private static final long READ_TIMEOUT_SECONDS = 30;
 
     private final Ringbuffer<SrsItem> ringbuffer;
 
@@ -118,15 +120,17 @@ public final class SrsRingbuffer {
 
     /**
      * Reads up to {@code count} changes from {@code seq} in one partition operation, never more than the ring
-     * returns in one read. Every sequence asked for must be at or before the tail, so this does not block.
+     * returns in one read. The ring moves a start below its head or past its tail instead of refusing it, so the
+     * caller checks each returned sequence. Waits at most {@link #READ_TIMEOUT_SECONDS}.
      */
-    public List<SrsItem> readMany(long seq, int count) {
+    public com.hazelcast.ringbuffer.ReadResultSet<SrsItem> readMany(long seq, int count) {
         try {
-            var read = ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).toCompletableFuture().join();
-            var items = new java.util.ArrayList<SrsItem>(read.size());
-            for (int i = 0; i < read.size(); i++) items.add(read.get(i));
-            return items;
+            return ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).toCompletableFuture()
+                    .orTimeout(READ_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS).join();
         } catch (CompletionException e) {
+            if (e.getCause() instanceof java.util.concurrent.TimeoutException) {
+                throw new IllegalStateException("no srs ring record arrived within " + READ_TIMEOUT_SECONDS + " s at seq " + seq, e);
+            }
             if (e.getCause() instanceof RuntimeException cause) throw translate(cause);
             throw e;
         } catch (RuntimeException raised) {
