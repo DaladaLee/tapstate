@@ -768,9 +768,15 @@ public final class MongoSrsLogStore implements SrsLogStore {
         }
         boolean trimmed = page.through > observed.trimmedThrough();
         if (trimmed) {
-            page.publish(session, ring);
-            collection.deleteMany(session, new Document("_id",
-                    new Document("$gte", key(ring, first)).append("$lte", key(ring, page.through))));
+            var retired = new Document("_id", new Document("$gte", key(ring, first)).append("$lte", key(ring, page.through)));
+            // Diagnostic knob: update the bounds row last, so the page holds it only briefly before commit.
+            if (Boolean.getBoolean("tapstate.diag.srsTrimPublishLast")) {
+                collection.deleteMany(session, retired);
+                page.publish(session, ring);
+            } else {
+                page.publish(session, ring);
+                collection.deleteMany(session, retired);
+            }
         }
         return new TrimPage(page.through, limit, page.through < limit && page.rows == TRIM_BATCH_SIZE, trimmed);
     }
