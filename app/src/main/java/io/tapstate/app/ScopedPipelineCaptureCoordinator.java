@@ -2874,7 +2874,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         // Right after a start the capture permit is denied until the cluster membership is committed; such a
         // Source is tried again after 1 s, then 2, 4 and 8 s, rather than only on the next full pass.
-        if (!listed) return;
+        if (!listed) {
+            if (!retrySources.isEmpty()) {
+                nextSourceRetry = now + reconcileBackoff;
+                reconcileBackoff = Math.min(2 * reconcileBackoff, Duration.ofSeconds(10).toNanos());
+            }
+            return;
+        }
         if (!unadmitted.equals(retrySources)) LOG.info("Shared SRS Sources not admitted yet: {}", unadmitted);
         retrySources = unadmitted;
         if (unadmitted.isEmpty()) {
@@ -2890,7 +2896,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
     }
 
-    /** Admits the Source's shared log; false when the capture permit was denied, so a retry may admit it. */
+    /** Admits the Source's shared log; false when the capture permit was denied while admission is still pending. */
     private synchronized boolean admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
         if (closed.get()) return true;
         var artifact = connectors.resolveCaptureStartup(source.connector());
@@ -2904,7 +2910,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var owner = owners.get(original.captureId());
         if (owner == null) {
             var permit = execution.ownership().acquireInitial(new CaptureId(original.captureId()));
-            if (!permit.acquired() || permit.fence() == null) return false;
+            // Denied while this member's admission is still settling: retry soon. Denied otherwise: another
+            // owner holds the capture, which the full pass keeps checking.
+            if (!permit.acquired() || permit.fence() == null) return !execution.ownership().admissionPending();
             owner = newOwner(original, permit);
             var opened = owner;
             try {
