@@ -9,6 +9,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.DeleteManyModel;
+import com.mongodb.client.model.ReplaceOneModel;
+import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.WriteModel;
@@ -207,11 +209,13 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 throw new IllegalArgumentException("one SRS log batch must carry one workload claim fence");
             }
             Document key = key(ring, seq++);
-            // A literal replacement pipeline preserves replacement semantics while keeping these
-            // statements in the same driver UPDATE batch as the monotonic bounds update below.
-            writes.add(new UpdateOneModel<>(new Document("_id", key),
-                    List.of(new Document("$replaceWith", new Document("$literal", toDocument(key, record)))),
-                    new UpdateOptions().upsert(true)));
+            // Split bounds are written apart from the events, so a split append replaces each event directly. Otherwise
+            // a literal replacement pipeline preserves replacement semantics while keeping these statements in the
+            // same driver UPDATE batch as the monotonic bounds update below.
+            writes.add(split ? new ReplaceOneModel<>(new Document("_id", key), toDocument(key, record), new ReplaceOptions().upsert(true))
+                    : new UpdateOneModel<>(new Document("_id", key),
+                            List.of(new Document("$replaceWith", new Document("$literal", toDocument(key, record)))),
+                            new UpdateOptions().upsert(true)));
         }
         if (split) {
             var reader = new EvidenceReader(fence, original.getFirst().epoch());
