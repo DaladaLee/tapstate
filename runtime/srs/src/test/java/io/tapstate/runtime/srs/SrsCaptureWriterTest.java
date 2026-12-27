@@ -632,8 +632,7 @@ class SrsCaptureWriterTest {
                 error -> assertThat(error.code()).isEqualTo(CaptureError.STILL_ENDING));
         release.countDown();
         source.close(); writer.stopSources();
-        // The append ran into the stop's fence: neither it nor what the source reports after the stop is the capture's failure.
-        f.delivered.get().onFailure(new io.tapstate.core.common.FailureFact(new IllegalStateException("closed stream")));
+        // The append ran into the stop's fence, which is not the capture's failure.
         assertThat(f.log.rows).isEmpty(); assertThat(health.failure()).isEmpty(); assertThat(f.saved).hasSize(1);
     }
     @Test void aCloseRacingAHandOffRaisesTheCodedFenceAndLeavesNothingInFlight() {
@@ -647,7 +646,7 @@ class SrsCaptureWriterTest {
         source.close(); writer.awaitHandedOff();
         assertThat(f.log.rows).isEmpty(); assertThat(health.failure()).isEmpty();
     }
-    @Test void aFinishedWriterRecordsNothingItsSourceReportsButAFailedFinishDoes() {
+    @Test void aFinishedWriterStillFailsTheCaptureForABatchItCanNoLongerWrite() {
         var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth(); var delivering = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, delivering, true), f.config(), CaptureStart.present(), health)) {
             delivering.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("last")));
@@ -655,10 +654,11 @@ class SrsCaptureWriterTest {
             assertThat(f.saved.getLast().position().token()).isEqualTo("last");
             var fenced = catchThrowable(() -> f.delivered.get().onBatch(List.of(), Optional.of(new SourcePosition("after"))));
             code(fenced, IoError.CACHE_BUSINESS_FENCED);
+            // A tail kept after its finish must not stall silently: the fence is the capture's failure, as before.
             f.delivered.get().onFailure(new io.tapstate.core.common.FailureFact(fenced));
-            assertThat(health.failure()).isEmpty();
+            assertThat(health.failure()).containsSame(fenced);
         }
-        // A finish whose flush fails has not stopped the writer: what the source reports next is still recorded.
+        // A finish whose flush fails leaves the writer open: what the source reports next is recorded.
         var g = new Fixture(); var failing = g.writer(true); var failed = new CaptureHealth(); var callback = new AtomicReference<CaptureListener>();
         try (var source = failing.start(g.port(failing, callback, true), g.config(), CaptureStart.present(), failed)) {
             callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("pending")));
@@ -667,6 +667,43 @@ class SrsCaptureWriterTest {
             g.delivered.get().onFailure(new io.tapstate.core.common.FailureFact(new IllegalStateException("source failed")));
             assertThat(failed.failure()).hasValueSatisfying(error -> assertThat(error).hasMessage("source failed"));
         }
+    }
+    @Test void aFailedAppendIsStillRecordedWhenTheSourceCannotCodeIt() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var uncodable = new IllegalStateException("diagnostic unavailable");
+        f.facts = failure -> { throw uncodable; };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health)) {
+            f.delivered.get().onBatch(List.of(Envelope.ddl(1, "quiet", Map.of("origin", "alter table"))), Optional.of(new SourcePosition("unsafe")));
+            var recorded = await(() -> health.failure().orElse(null));
+            code(recorded, IoError.SRS_MODEL_UNAVAILABLE);
+            assertThat(recorded.getSuppressed()).containsExactly(uncodable);
+            // The source's own report of the same failure, after the hand-off raised it, is not a second one.
+            var raised = catchThrowable(() -> f.delivered.get().onBatch(List.of(), Optional.empty()));
+            f.delivered.get().onFailure(new io.tapstate.core.common.FailureFact(new IllegalStateException("second report", raised)));
+            assertThat(health.failure()).containsSame(recorded);
+        }
+    }
+    @Test void anAppendThreadThatCannotStartLeavesNothingInFlightForAStop() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
+        var unstartable = new OutOfMemoryError("unable to create native thread");
+        var appender = SrsCaptureWriter.class.getDeclaredField("appender"); appender.setAccessible(true);
+        ((java.util.concurrent.ExecutorService) appender.get(writer)).shutdown();
+        appender.set(writer, new java.util.concurrent.AbstractExecutorService() {
+            @Override public void execute(Runnable command) { throw unstartable; }
+            @Override public void shutdown() {}
+            @Override public List<Runnable> shutdownNow() { return List.of(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return false; }
+        });
+        assertThatThrownBy(() -> f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
+                Optional.of(new SourcePosition("never")))).isSameAs(unstartable);
+        long started = System.nanoTime();
+        source.close();
+        writer.awaitHandedOff();
+        assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started)).isLessThan(5);
+        assertThat(f.log.rows).isEmpty();
     }
     @Test void concurrentHandOffsWriteEveryBatchOneAtATime() throws Exception {
         var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();

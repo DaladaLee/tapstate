@@ -40,6 +40,7 @@ import java.util.function.Supplier;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(SrsCaptureWriter.class.getName());
     private final CacheBusinessScope scope;
     private final String chainId;
     private final String startupResumeToken;
@@ -58,10 +59,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Runnable guard;
     private final boolean positionEditsRestricted;
     private final AtomicBoolean closed = new AtomicBoolean();
-    // Set by an orderly close only: failures the source reports after it are the stop's, not the capture's.
-    private volatile boolean stopping;
     /** As long as the source's own stop waits for its stream to end. */
-    private static final long STOP_MILLIS = 7000;
+    private static final long STOP_NANOS = TimeUnit.SECONDS.toNanos(7);
     private static final CompletableFuture<Throwable> APPENDED = CompletableFuture.completedFuture(null);
     private final ExecutorService appender = Executors.newSingleThreadExecutor(
             task -> Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").unstarted(task));
@@ -331,13 +330,14 @@ public final class SrsCaptureWriter implements AutoCloseable {
         try {
             var recorded = (CaptureStartedListener) health.recording(new CaptureStartedListener() {
                 @Override public void onStart(SourcePosition position) {
-                    try { began(position); } catch (RuntimeException | Error failure) { end(); throw failure; }
+                    try { began(position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) { append(events, position); }
             });
-            Subscription source = observation.start(handingOff(recorded), listener -> {
+            var handing = handingOff(recorded);
+            Subscription source = observation.start(handing, listener -> {
                 var cdc = port.cdc(config, start, listener, this::beforeRead);
-                failureReport.complete(failure -> listener.onFailure(cdc.failureFact(failure)));
+                failureReport.complete(failure -> report(handing, cdc, failure));
                 return cdc;
             });
             sourceHandles.add(source);
@@ -348,7 +348,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
             }
             return new Subscription() {
                 @Override public void acknowledge(SourcePosition durable) { requireActive(); source.acknowledge(durable); }
-                @Override public void close() { SrsCaptureWriter.this.close(); stopSource(source); awaitAppended(true); }
+                @Override public void close() {
+                    long deadline = System.nanoTime() + STOP_NANOS;
+                    SrsCaptureWriter.this.close(); stopSource(source); awaitStopped(deadline);
+                }
             };
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
@@ -405,6 +408,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
 
     /** Cleanup never needs business activation; a failed start retains the original source until it closes. */
     public void stopSources() {
+        long deadline = System.nanoTime() + STOP_NANOS;
         Throwable first = null;
         for (var source : List.copyOf(sourceHandles)) {
             try { stopSource(source); }
@@ -414,7 +418,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
         if (first instanceof RuntimeException runtime) throw runtime;
         if (first instanceof Error error) throw error;
-        awaitAppended(true);
+        awaitStopped(deadline);
     }
     private void stopSource(Subscription source) {
         if (!sourceHandles.contains(source)) return;
@@ -437,14 +441,17 @@ public final class SrsCaptureWriter implements AutoCloseable {
      */
     private CaptureStartedListener handingOff(CaptureStartedListener recorded) {
         return new CaptureStartedListener() {
+            // A stream fails at most once: the source's report of an append failure already reported here is dropped.
+            private final AtomicBoolean failed = new AtomicBoolean();
             @Override public void onStart(SourcePosition position) { recorded.onStart(position); }
             @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
-                try { handOff(recorded, events, position); } catch (RuntimeException | Error failure) { end(); throw failure; }
+                try { handOff(recorded, events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
             }
-            // Like a source asked to close, a stopped writer reports nothing of what its stop caused.
-            @Override public void onError(Throwable error) { if (!stopping) recorded.onError(error); }
-            @Override public void onError(Throwable error, Map<String, Object> diagnostic) { if (!stopping) recorded.onError(error, diagnostic); }
-            @Override public void onFailure(io.tapstate.core.common.FailureFact failure) { if (!stopping) recorded.onFailure(failure); }
+            @Override public void onError(Throwable error) { if (failed.compareAndSet(false, true)) recorded.onError(error); }
+            @Override public void onError(Throwable error, Map<String, Object> diagnostic) {
+                if (failed.compareAndSet(false, true)) recorded.onError(error, diagnostic);
+            }
+            @Override public void onFailure(io.tapstate.core.common.FailureFact failure) { if (failed.compareAndSet(false, true)) recorded.onFailure(failure); }
             @Override public void onAcknowledged(SourcePosition position) { recorded.onAcknowledged(position); }
             @Override public void onAcknowledgeFailed(Throwable failure) { recorded.onAcknowledgeFailed(failure); }
         };
@@ -459,7 +466,11 @@ public final class SrsCaptureWriter implements AutoCloseable {
             // Published before it can run, so a stop always waits for the append that may write.
             inFlight = appended;
             try { appender.execute(() -> appendNow(recorded, batch, position, appended)); }
-            catch (RejectedExecutionException closing) { appended.complete(null); throw fenced(); }
+            catch (RuntimeException | Error unstarted) {
+                appended.complete(null);
+                if (unstarted instanceof RejectedExecutionException) throw fenced();
+                throw unstarted;
+            }
         }
     }
 
@@ -468,7 +479,15 @@ public final class SrsCaptureWriter implements AutoCloseable {
      * thread has already recorded it.
      */
     void awaitHandedOff() {
-        var failed = awaitAppended(false);
+        Throwable failed;
+        try {
+            failed = inFlight.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("the SRS capture hand-off was interrupted");
+        } catch (ExecutionException impossible) {
+            throw new IllegalStateException(impossible);
+        }
         if (failed == null) return;
         inFlight = APPENDED;
         if (failed instanceof Error error) throw error;
@@ -485,17 +504,31 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 failed = failure;
                 // A writer already closed failed because of that close, which its closer reports if it must.
                 if (!closed.get()) failureReport.thenAccept(report -> report.accept(failure));
-                end();
+                close();
             }
         }
         appended.complete(failed);
     }
 
-    /** Waits for the batch in flight and returns its failure; a stop waits as long as the source's own stop. */
-    private Throwable awaitAppended(boolean stop) {
-        var appending = inFlight;
+    /** Reports a failed append the way the source reports a failed callback, and logs it as the source would. */
+    private static void report(CaptureListener handing, Subscription source, Throwable failure) {
+        io.tapstate.core.common.FailureFact fact;
         try {
-            return stop ? appending.get(STOP_MILLIS, TimeUnit.MILLISECONDS) : appending.get();
+            fact = source.failureFact(failure);
+        } catch (RuntimeException | Error uncoded) {
+            if (uncoded != failure) failure.addSuppressed(uncoded);
+            fact = new io.tapstate.core.common.FailureFact(failure);
+        }
+        var cause = fact.cause();
+        LOG.log(System.Logger.Level.WARNING, () -> "SRS capture append stopped on a failure ["
+                + (cause instanceof TapstateException coded ? coded.code().code() : cause.getClass().getName()) + "]", cause);
+        handing.onFailure(fact);
+    }
+
+    /** A stop returns once no append can write any more, or reports the capture still ending at its deadline. */
+    private void awaitStopped(long deadline) {
+        try {
+            inFlight.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException | InterruptedException waiting) {
             if (waiting instanceof InterruptedException) Thread.currentThread().interrupt();
             throw new TapstateException(CaptureError.STILL_ENDING, Map.of("captureId", fence.key().resourceId()), waiting);
@@ -600,11 +633,6 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 Map.of("chain", opened.miningChainId(), "table", table, "version", "0"), null);
     }
     @Override public void close() {
-        stopping = true;
-        end();
-    }
-    /** Closes the writer on a failure of its own, which the source still reports as the capture's. */
-    private void end() {
         closed.set(true);
         appender.shutdown();
         var probe = capabilityProbe.getAndSet(null);
