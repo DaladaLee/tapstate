@@ -2891,8 +2891,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 : stores.preparations().load(((CaptureCreationResult.AlreadyIssued) request).preparation());
         var original = prepared.preparation();
         var owner = owners.get(original.captureId());
+        LOG.info("DIAG admitSourceLog source={} capture={} request={} owner={}", source.id(), original.captureId(),
+                request.getClass().getSimpleName(), owner == null ? "none" : "ended=" + owner.ended.get() + " stopping=" + owner.stopping
+                        + " samePrepared=" + original.equals(owner.prepared) + " demand=" + owner.demand.get());
         if (owner == null) {
             var permit = execution.ownership().acquireInitial(new CaptureId(original.captureId()));
+            LOG.info("DIAG admitSourceLog permit acquired={} fence={}", permit.acquired(), permit.fence() != null);
             if (!permit.acquired() || permit.fence() == null) return;
             owner = newOwner(original, permit);
             var opened = owner;
@@ -2925,6 +2929,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 .filter(binding -> binding.contentHash().equals(sourceHash))
                 .map(binding -> binding.identity().incarnation()).orElse(null);
         var demand = new SourceLogDemand(Set.copyOf(selectedTables), retentionDays(source), sourceHash, incarnation);
+        LOG.info("DIAG admitSourceLog demand changed={}", !demand.equals(owner.sourceDemand.get(source.id())));
         if (!demand.equals(owner.sourceDemand.put(source.id(), demand))) {
             owner.retireToTrim = false;
             owner.demandRevision++;
