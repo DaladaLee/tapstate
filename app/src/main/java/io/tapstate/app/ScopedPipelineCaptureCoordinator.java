@@ -70,6 +70,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private NativeSrsReplicaCoordinator replicas;
     private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
+    private long reconcileBackoff = Duration.ofSeconds(1).toNanos();
+    private Set<String> retrySources = Set.of();
     private long nextStoppedPrune;
     private String stoppedPruneCursor;
     private final SnapshotBuffer buffer;
@@ -3035,6 +3037,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         long now = System.nanoTime();
         if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
         nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        var unadmitted = new HashSet<String>();
         try {
             active();
             var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
@@ -3049,17 +3052,30 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 }
             }
             for (var source : enabled) {
+                // A retry ahead of the full period revisits only the Sources the previous pass did not admit.
+                if (!retrySources.isEmpty() && !retrySources.contains(source.id())) continue;
                 try {
                     var schema = SourceDiscovery.matched(configured.schemas().get(source.id()), source);
                     if (schema == null && source.tables() == null) continue;
-                    admitSourceLog(source, SourceCaptureResolution.of(source, schema));
+                    if (!admitSourceLog(source, SourceCaptureResolution.of(source, schema))) unadmitted.add(source.id());
                 } catch (RuntimeException unavailable) {
+                    unadmitted.add(source.id());
                     LOG.debug("Could not reconcile shared logging for Source {}", source.id(), unavailable);
                 }
             }
             pruneStoppedLogs(now);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not read enabled SRS Sources", unavailable);
+        }
+        // Right after a start the capture permit is denied until the cluster membership is committed; such a
+        // Source is tried again after 1 s, then 2, 4 and 8 s, rather than a full period later.
+        if (!unadmitted.equals(retrySources)) LOG.info("Shared SRS Sources not admitted yet: {}", unadmitted);
+        retrySources = unadmitted;
+        if (unadmitted.isEmpty()) {
+            reconcileBackoff = Duration.ofSeconds(1).toNanos();
+        } else {
+            nextSourceReconcile = now + reconcileBackoff;
+            reconcileBackoff = Math.min(2 * reconcileBackoff, Duration.ofSeconds(10).toNanos());
         }
     }
 
@@ -3068,8 +3084,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || source.mode() == null && source.srs() != null && Boolean.TRUE.equals(source.srs().enabled()));
     }
 
-    private synchronized void admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
-        if (closed.get()) return;
+    /** Admits the Source's shared log; false when the capture permit was denied, so a retry may admit it. */
+    private synchronized boolean admitSourceLog(SourceResource source, SourceCaptureResolution selected) {
+        if (closed.get()) return true;
         var artifact = connectors.resolveCaptureStartup(source.connector());
         var sourceHash = CanonicalHash.of(source);
         var request = stores.configuration().issueForSource(stores.scope(), source.id(), sourceHash,
@@ -3081,7 +3098,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var owner = owners.get(original.captureId());
         if (owner == null) {
             var permit = execution.ownership().acquireInitial(new CaptureId(original.captureId()));
-            if (!permit.acquired() || permit.fence() == null) return;
+            if (!permit.acquired() || permit.fence() == null) return false;
             owner = newOwner(original, permit);
             var opened = owner;
             try {
@@ -3103,7 +3120,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 throw failed;
             }
         }
-        if (owner.ended.get() || owner.stopping || !original.equals(owner.prepared)) return;
+        if (owner.ended.get() || owner.stopping || !original.equals(owner.prepared)) return true;
         for (var other : owners.values()) {
             if (other != owner && other.sourceDemand.remove(source.id()) != null) other.sourceDemandRemoved();
         }
@@ -3118,6 +3135,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.demandRevision++;
             owner.demand.set(true);
         }
+        return true;
     }
 
     private void pruneStoppedLogs(long now) {
