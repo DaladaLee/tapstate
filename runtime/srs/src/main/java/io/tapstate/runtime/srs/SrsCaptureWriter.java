@@ -58,6 +58,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
             task -> appendThread = Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").unstarted(task));
     private volatile java.util.concurrent.Future<Void> inFlight;
     private final Object handOffs = new Object();
+    private volatile boolean stopping;
+    private volatile boolean failureRaised;
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
     private final Map<String, SrsModel> published = new LinkedHashMap<>();
@@ -397,16 +399,32 @@ public final class SrsCaptureWriter implements AutoCloseable {
             awaitInFlight();
             requireActive();
             var batch = List.copyOf(events);
+            var task = new java.util.concurrent.FutureTask<Void>(() -> {
+                try { recorded.onBatch(batch, position); } catch (RuntimeException | Error failure) { reportLater(recorded, failure); throw failure; }
+                return null;
+            });
+            // Published before it can run, so a close always waits for the append that may write.
+            inFlight = task;
             try {
-                inFlight = appender.submit(() -> {
-                    try { recorded.onBatch(batch, position); } catch (RuntimeException | Error failure) { recorded.onError(failure); throw failure; }
-                    return null;
-                });
+                appender.execute(task);
             } catch (java.util.concurrent.RejectedExecutionException closing) {
+                task.cancel(false);
                 requireActive();
                 throw closing;
             }
         }
+    }
+
+    /**
+     * Records a failed append in the capture health unless a stop caused it, a few seconds later so the connector's
+     * own coded report of it, raised by the next hand-off, comes first while the source still delivers.
+     */
+    private void reportLater(CaptureListener recorded, Throwable failure) {
+        if (stopping) return;
+        failureRaised = false;
+        java.util.concurrent.CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
+            if (!failureRaised && !stopping) recorded.onError(failure);
+        });
     }
 
     /** Waits for the batch in flight and raises its failure once. */
@@ -420,6 +438,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             throw new CancellationException("the SRS capture hand-off was interrupted");
         } catch (ExecutionException failed) {
             inFlight = null;
+            failureRaised = true;
             if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
             if (failed.getCause() instanceof Error error) throw error;
             throw new IllegalStateException(failed.getCause());
@@ -499,6 +518,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     void finishCheckpointing() {
+        stopping = true;
         awaitInFlight();
         synchronized (this) {
             flushCheckpoint();
@@ -508,20 +528,25 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     /**
-     * Waits up to a minute for the batch in flight, whatever its outcome (a failure is already in the capture health),
-     * so no ring write lands after the writer stopped. Not on the append thread itself, and not under this writer's
-     * monitor, which the append needs.
+     * Waits for the batch in flight, whatever its outcome, through interrupts, so no ring write lands after the writer
+     * stopped. Not on the append thread itself; and not under this writer's monitor, where the append cannot have
+     * started writing and, once it can, finds the writer closed before it writes.
      */
     private void awaitInFlightQuietly() {
         var previous = inFlight;
         if (previous == null || Thread.currentThread() == appendThread || Thread.holdsLock(this)) return;
-        try {
-            previous.get(60, TimeUnit.SECONDS);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException | CancellationException | TimeoutException ignored) {
-            // A failure is in the capture health already; a write still running after a minute is left to its fence.
+        boolean interrupted = false;
+        while (true) {
+            try {
+                previous.get();
+                break;
+            } catch (InterruptedException again) {
+                interrupted = true;
+            } catch (ExecutionException | CancellationException ended) {
+                break;
+            }
         }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 
     private void ready() {
@@ -540,6 +565,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 Map.of("chain", opened.miningChainId(), "table", table, "version", "0"), null);
     }
     @Override public void close() {
+        if (Thread.currentThread() != appendThread) stopping = true;
         closed.set(true);
         appender.shutdown();
         var probe = capabilityProbe.getAndSet(null);
