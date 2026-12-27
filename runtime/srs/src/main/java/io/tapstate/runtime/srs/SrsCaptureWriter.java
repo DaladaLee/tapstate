@@ -9,6 +9,7 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.capture.CaptureConfig;
+import io.tapstate.spi.capture.CaptureListener;
 import io.tapstate.spi.capture.CapturePort;
 import io.tapstate.spi.capture.CaptureStart;
 import io.tapstate.spi.capture.CaptureStartedListener;
@@ -56,6 +57,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final java.util.concurrent.ExecutorService appender = java.util.concurrent.Executors.newSingleThreadExecutor(
             task -> appendThread = Thread.ofPlatform().daemon().name("tapstate-srs-capture-append").unstarted(task));
     private volatile java.util.concurrent.Future<Void> inFlight;
+    private final Object handOffs = new Object();
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
     private final Map<String, SrsModel> published = new LinkedHashMap<>();
@@ -272,14 +274,15 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 || !startupResumeToken.equals(resume.position().token()))) throw unproven();
         if (!started.compareAndSet(false, true)) throw unproven();
         try {
-            Subscription source = observation.start(health.recording(new CaptureStartedListener() {
+            var recorded = (CaptureStartedListener) health.recording(new CaptureStartedListener() {
                 @Override public void onStart(SourcePosition position) {
                     try { began(position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
-                    try { handOff(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+                    try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
-            }), listener -> port.cdc(config, start, listener, this::beforeRead));
+            });
+            Subscription source = observation.start(handingOff(recorded), listener -> port.cdc(config, start, listener, this::beforeRead));
             sourceHandles.add(source);
             try { requireActive(); }
             catch (RuntimeException | Error failure) {
@@ -370,20 +373,43 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     /**
-     * Writes a source batch on the append thread and returns once the previous batch is written, so the source reads
-     * the next batch while this one is written down. At most one batch is in flight; its failure closes the writer and
-     * surfaces on the next hand-off, and checkpointing waits for it.
+     * Hands each source batch to the append thread and returns once the previous batch is written, so the source reads
+     * the next batch while this one is written down. At most one batch is in flight. The batch passes the capture health
+     * on the append thread, so a position counts as received only once it is durable, and a failed append is recorded in
+     * the health at once; the next hand-off and checkpointing also raise it.
      */
-    private void handOff(List<Envelope> events, Optional<SourcePosition> position) {
-        awaitInFlight();
-        requireActive();
-        var batch = List.copyOf(events);
-        inFlight = appender.submit(() -> {
-            try { append(batch, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
-            return null;
-        });
+    private CaptureStartedListener handingOff(CaptureStartedListener recorded) {
+        return new CaptureStartedListener() {
+            @Override public void onStart(SourcePosition position) { recorded.onStart(position); }
+            @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
+                try { handOff(recorded, events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
+            }
+            @Override public void onError(Throwable error) { recorded.onError(error); }
+            @Override public void onError(Throwable error, Map<String, Object> diagnostic) { recorded.onError(error, diagnostic); }
+            @Override public void onFailure(io.tapstate.core.common.FailureFact failure) { recorded.onFailure(failure); }
+            @Override public void onAcknowledged(SourcePosition position) { recorded.onAcknowledged(position); }
+            @Override public void onAcknowledgeFailed(Throwable failure) { recorded.onAcknowledgeFailed(failure); }
+        };
     }
 
+    private void handOff(CaptureListener recorded, List<Envelope> events, Optional<SourcePosition> position) {
+        synchronized (handOffs) {
+            awaitInFlight();
+            requireActive();
+            var batch = List.copyOf(events);
+            try {
+                inFlight = appender.submit(() -> {
+                    try { recorded.onBatch(batch, position); } catch (RuntimeException | Error failure) { recorded.onError(failure); throw failure; }
+                    return null;
+                });
+            } catch (java.util.concurrent.RejectedExecutionException closing) {
+                requireActive();
+                throw closing;
+            }
+        }
+    }
+
+    /** Waits for the batch in flight and raises its failure once. */
     private void awaitInFlight() {
         var previous = inFlight;
         if (previous == null) return;
@@ -393,6 +419,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new CancellationException("the SRS capture hand-off was interrupted");
         } catch (ExecutionException failed) {
+            inFlight = null;
             if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
             if (failed.getCause() instanceof Error error) throw error;
             throw new IllegalStateException(failed.getCause());
@@ -472,28 +499,28 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     void finishCheckpointing() {
-        try { awaitInFlight(); } finally {
-            synchronized (this) {
-                flushCheckpoint();
-                close();
-            }
-            awaitInFlightQuietly();
+        awaitInFlight();
+        synchronized (this) {
+            flushCheckpoint();
+            close();
         }
+        awaitInFlightQuietly();
     }
 
     /**
-     * Waits for the batch in flight, whatever its outcome, so no ring write lands after the writer stopped. Not on the
-     * append thread itself, and not under this writer's monitor, which the append needs.
+     * Waits up to a minute for the batch in flight, whatever its outcome (a failure is already in the capture health),
+     * so no ring write lands after the writer stopped. Not on the append thread itself, and not under this writer's
+     * monitor, which the append needs.
      */
     private void awaitInFlightQuietly() {
         var previous = inFlight;
         if (previous == null || Thread.currentThread() == appendThread || Thread.holdsLock(this)) return;
         try {
-            previous.get();
+            previous.get(60, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-        } catch (ExecutionException | CancellationException ignored) {
-            // Its failure already closed the writer and is reported by the hand-off that waits for it.
+        } catch (ExecutionException | CancellationException | TimeoutException ignored) {
+            // A failure is in the capture health already; a write still running after a minute is left to its fence.
         }
     }
 
