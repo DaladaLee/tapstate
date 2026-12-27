@@ -27,6 +27,8 @@ import java.util.concurrent.CompletionException;
 public final class SrsRingbuffer {
 
     private static final String NAME_PREFIX = "srs.";
+    /** The most items one ring read returns (Hazelcast's read-many limit). */
+    private static final int MAX_READ = 1000;
 
     private final Ringbuffer<SrsItem> ringbuffer;
 
@@ -109,6 +111,24 @@ public final class SrsRingbuffer {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted reading srs ring at seq " + seq, e);
+        } catch (RuntimeException raised) {
+            throw translate(raised);
+        }
+    }
+
+    /**
+     * Reads up to {@code count} changes from {@code seq} in one partition operation, never more than the ring
+     * returns in one read. Every sequence asked for must be at or before the tail, so this does not block.
+     */
+    public List<SrsItem> readMany(long seq, int count) {
+        try {
+            var read = ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).toCompletableFuture().join();
+            var items = new java.util.ArrayList<SrsItem>(read.size());
+            for (int i = 0; i < read.size(); i++) items.add(read.get(i));
+            return items;
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof RuntimeException cause) throw translate(cause);
+            throw e;
         } catch (RuntimeException raised) {
             throw translate(raised);
         }
