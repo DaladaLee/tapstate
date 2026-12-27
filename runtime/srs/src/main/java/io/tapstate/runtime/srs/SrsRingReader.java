@@ -1,6 +1,5 @@
 package io.tapstate.runtime.srs;
 
-import com.hazelcast.ringbuffer.StaleSequenceException;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
@@ -377,25 +376,28 @@ public final class SrsRingReader {
                     sequence++;
                     emitted++;
                 }
+            } else if (log == null) {
+                SrsItem item = ring.readOne(sequence);
+                out.accept(item, sequence);
+                sequence++;
+                emitted++;
             } else {
                 // The head moves with every append. A ring read below it would load each record from the log
                 // on the ring's partition thread, the thread the appends run on, so a moved head sends the
                 // reader to the durable batch read above instead.
-                if (log != null && sequence < (head = ring.headSequence())) continue;
+                if (sequence < (head = ring.headSequence())) continue;
                 int size = (int) Math.min((long) max - emitted, tail - sequence + 1L);
-                java.util.List<SrsItem> items;
-                try {
-                    // One partition operation for the run instead of one per record: each waits behind the
-                    // append the partition thread is running.
-                    items = ring.readMany(sequence, size);
-                } catch (StaleSequenceException missing) {
-                    if (log == null) {
-                        throw missing;
+                // One partition operation for the run instead of one per record: each waits behind the append
+                // the partition thread is running.
+                var read = ring.readMany(sequence, size);
+                if (read.size() == 0) throw gap(sequence, "the hot ring returned no record for a retained sequence");
+                for (int i = 0; i < read.size(); i++) {
+                    SrsItem item = read.get(i);
+                    // A read that starts below the head or past the tail is moved there by the ring, not refused.
+                    if (read.getSequence(i) != sequence) {
+                        throw gap(sequence, "the hot ring returned sequence " + read.getSequence(i) + " instead");
                     }
-                    throw gap(sequence, "the hot ring lost the required record and the durable log could not serve it");
-                }
-                for (SrsItem item : items) {
-                    if (log != null && (item == null || item.epoch() < 1L)) {
+                    if (item == null || item.epoch() < 1L) {
                         throw gap(sequence, item == null ? "the required ring record is missing"
                                 : "the retained record has no verified original capture generation");
                     }
