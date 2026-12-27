@@ -176,7 +176,9 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     fixed.run();
                     owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::scheduleFlush, 10, 10, TimeUnit.SECONDS);
                     if (stores.batchCheckpoints().available()) {
-                        owned.maintenanceTask = checkpoints.scheduleWithFixedDelay(owned::scheduleMaintenance, 1, 1, TimeUnit.SECONDS);
+                        // Diagnostic knob: how often retention (trim) runs; the default keeps 1 s.
+                        long maintenanceMillis = Long.getLong("tapstate.diag.srsMaintenanceMillis", 1000L);
+                        owned.maintenanceTask = checkpoints.scheduleWithFixedDelay(owned::scheduleMaintenance, maintenanceMillis, maintenanceMillis, TimeUnit.MILLISECONDS);
                     }
                     return owned;
                 } finally { owned.operations.unlock(); }
