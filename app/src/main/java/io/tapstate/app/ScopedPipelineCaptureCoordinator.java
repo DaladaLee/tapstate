@@ -2909,10 +2909,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var original = prepared.preparation();
         var owner = owners.get(original.captureId());
         if (owner == null) {
+            boolean pending = execution.ownership().admissionPending();
             var permit = execution.ownership().acquireInitial(new CaptureId(original.captureId()));
             // Denied while this member's admission is still settling: retry soon. Denied otherwise: another
             // owner holds the capture, which the full pass keeps checking.
-            if (!permit.acquired() || permit.fence() == null) return !execution.ownership().admissionPending();
+            if (!permit.acquired() || permit.fence() == null) {
+                if (pending || execution.ownership().admissionPending()) return false;
+                LOG.debug("Capture {} of Source {} is held by another owner", original.captureId(), source.id());
+                return true;
+            }
             owner = newOwner(original, permit);
             var opened = owner;
             try {
