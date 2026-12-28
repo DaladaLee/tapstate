@@ -464,9 +464,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (collection.find(session, range).projection(new Document("_id", 1)).first() == null) {
             List<WriteModel<Document>> inserts = new ArrayList<>(documents.size());
             for (Document document : documents) inserts.add(new InsertOneModel<>(document));
-            int inserted = collection.bulkWrite(session, inserts, new BulkWriteOptions().ordered(true)).getInsertedCount();
-            if (inserted != documents.size()) throw unreadableSplit("events");
-            return new EventWrites(inserted, true, 0, 0);
+            // An ordered, acknowledged bulk write in a transaction inserts every document or throws.
+            collection.bulkWrite(session, inserts, new BulkWriteOptions().ordered(true));
+            return new EventWrites(documents.size(), true, 0, 0);
         }
         var result = collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
         return new EventWrites(result.getUpserts().size(),

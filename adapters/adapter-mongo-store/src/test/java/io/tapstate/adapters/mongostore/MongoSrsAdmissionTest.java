@@ -69,7 +69,6 @@ class MongoSrsAdmissionTest {
         // No event of the batch is stored yet unless a case says otherwise, so the append inserts directly.
         when(events.find(eq(session), any(Bson.class))).thenReturn(existing);
         when(existing.first()).thenReturn(null);
-        when(write.getInsertedCount()).thenReturn(1);
         when(models.requireEvent(eq(session), eq(RING), any(), eq(true))).thenReturn(new MongoSrsModelStore.EventModelRange(0, null));
         store = new MongoSrsLogStore(client, events, bounds, claims, models);
     }
