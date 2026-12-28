@@ -776,6 +776,63 @@ class SrsCaptureWriterTest {
             }
         }
     }
+    @Test void anOwnerFenceOnTheAppendThreadIsLeftToTheStopThatFollowsIt() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health);
+        f.onAppendGuard = () -> f.active.set(false);
+        f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("fenced")));
+        Thread.sleep(500);
+        // An owner fences its capture mostly to stop it, so the fence waits for that stop rather than failing the capture.
+        assertThat(health.failure()).isEmpty();
+        source.close();
+        assertThat(health.failure()).isEmpty(); assertThat(f.log.rows).isEmpty();
+    }
+    @Test void anOwnerFenceThatNoStopFollowsFailsTheCaptureOnceTheStopBoundHasPassed() throws Exception {
+        var f = new Fixture(); var writer = f.writer(); var health = new CaptureHealth();
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(), CaptureStart.present(), health)) {
+            f.onAppendGuard = () -> f.active.set(false);
+            long handedOff = System.nanoTime();
+            f.delivered.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("fenced")));
+            long deadline = handedOff + TimeUnit.SECONDS.toNanos(15);
+            while (health.failure().isEmpty() && System.nanoTime() < deadline) Thread.sleep(50);
+            code(health.failure().orElseThrow(), IoError.CACHE_BUSINESS_FENCED);
+            assertThat(System.nanoTime() - handedOff).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(6));
+            assertThat(f.log.rows).isEmpty();
+        }
+    }
+    @Test void aHandOffDuringFinishingWaitsForTheFinishAndIsRefused() throws Exception {
+        var f = new Fixture(); var writer = f.writer(true); var health = new CaptureHealth(); var delivering = new AtomicReference<CaptureListener>();
+        var writing = new CountDownLatch(1); var release = new CountDownLatch(1); var finishingThread = new AtomicReference<Thread>();
+        try (var source = writer.start(f.port(writer, delivering, true), f.config(), CaptureStart.present(), health);
+                var finisher = Executors.newSingleThreadExecutor(); var deliverer = Executors.newSingleThreadExecutor()) {
+            delivering.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("first")));
+            f.onAppendGuard = () -> { writing.countDown(); await(release); };
+            f.delivered.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)), Optional.of(new SourcePosition("held")));
+            await(writing);
+            // Finishing flushes slowly, so a hand-off that did not wait for it would be written after the flush.
+            f.onGuard = () -> {
+                if (Thread.currentThread() != finishingThread.get()) return;
+                try { Thread.sleep(300); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            };
+            var finishing = finisher.submit(() -> { finishingThread.set(Thread.currentThread()); writer.finishCheckpointing(); return null; });
+            Thread.sleep(200);
+            var late = deliverer.submit(() -> {
+                f.delivered.get().onBatch(List.of(Envelope.insert(3, "orders", Map.of("id", 3), null)), Optional.of(new SourcePosition("late")));
+                return null;
+            });
+            Thread.sleep(200);
+            assertThat(finishing).isNotDone(); assertThat(late).isNotDone();
+            f.onAppendGuard = () -> {};
+            release.countDown();
+            finishing.get(10, TimeUnit.SECONDS);
+            var refused = catchThrowable(() -> late.get(10, TimeUnit.SECONDS));
+            assertThat(refused).isInstanceOf(ExecutionException.class);
+            code(refused.getCause(), IoError.CACHE_BUSINESS_FENCED);
+            assertThat(f.saved.getLast().position().token()).isEqualTo("held");
+            assertThat(f.log.largestSequence(f.ring("orders"))).isEqualTo(1);
+            assertThat(health.failure()).isEmpty();
+        }
+    }
     private static boolean closed(SrsCaptureWriter writer) {
         try {
             var field = SrsCaptureWriter.class.getDeclaredField("closed"); field.setAccessible(true);
