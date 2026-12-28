@@ -1374,6 +1374,139 @@ class ScopedPipelineCaptureCoordinatorTest {
                 definition, SourceCaptureResolution.of(definition));
     }
 
+    /** A saved shared Source whose every capture permit is denied, with maintenance driven by hand. */
+    private static Fixture deniedSavedSource(boolean admissionPending) throws Exception {
+        var f = new Fixture(ReadMode.CDC_ONLY);
+        var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+        timer.shutdownNow();
+        assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+        var prepared = ((CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null)).preparation();
+        var artifact = f.connectors.resolve("fixture");
+        when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+        when(f.configuration.issueForSource(eq(BUSINESS), anyString(), anyString(), anyString(), any()))
+                .thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
+        when(f.ownership.admissionPending()).thenReturn(admissionPending);
+        f.coordinator.withSavedSources(f.memory.artifacts(), f.memory.schemas());
+        return f;
+    }
+
+    /** Runs maintenance every 100 ms until the Source has asked for its permit {@code attempts} times or the budget ends. */
+    private static void tickUntilAttempts(Fixture f, int attempts, Duration budget) throws InterruptedException {
+        long deadline = System.nanoTime() + budget.toNanos();
+        while (mockingDetails(f.ownership).getInvocations().stream()
+                .filter(call -> call.getMethod().getName().equals("acquireInitial")).count() < attempts
+                && System.nanoTime() - deadline < 0) {
+            Thread.sleep(100);
+            tick(f);
+        }
+    }
+
+    private static void tick(Fixture f) {
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+    }
+
+    private static void makeFullPassDue(Fixture f) {
+        org.springframework.test.util.ReflectionTestUtils.setField(f.coordinator, "nextSourceReconcile", System.nanoTime());
+    }
+
+    @Test void aSourceDeniedWhileItsMemberIsBeingAdmittedIsTriedAgainBeforeTheNextFullPass() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            long first = System.nanoTime();
+            tick(f);
+            verify(f.ownership).acquireInitial(any());
+
+            // The full pass is 10 s apart; the retry is due 1 s after the denial.
+            tickUntilAttempts(f, 2, Duration.ofSeconds(5));
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+            assertThat(Duration.ofNanos(System.nanoTime() - first)).isBetween(Duration.ofMillis(900), Duration.ofSeconds(5));
+        }
+    }
+
+    @Test void retriesBackOffWhileTheMemberStaysUnadmitted() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            var asked = new CopyOnWriteArrayList<Long>();
+            doAnswer(call -> {
+                asked.add(System.nanoTime());
+                return new CaptureOwnership.Permit(false, f.capture);
+            }).when(f.ownership).acquireInitial(any());
+            tick(f);
+
+            tickUntilAttempts(f, Integer.MAX_VALUE, Duration.ofMillis(4500));
+
+            assertThat(asked).as("the first pass, then retries 1 s and 2 s apart; the next is due 4 s later").hasSize(3);
+            assertThat(Duration.ofNanos(asked.get(1) - asked.get(0))).isBetween(Duration.ofMillis(900), Duration.ofMillis(1600));
+            assertThat(Duration.ofNanos(asked.get(2) - asked.get(1))).isBetween(Duration.ofMillis(1900), Duration.ofMillis(2600));
+        }
+    }
+
+    @Test void aRefusalWhileAdmissionWasStillPendingBeforeTheAttemptIsRetried() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            // Pending until the attempt is refused, admitted from then on.
+            var pending = new AtomicBoolean(true);
+            when(f.ownership.admissionPending()).thenAnswer(call -> pending.get());
+            doAnswer(call -> {
+                pending.set(false);
+                return new CaptureOwnership.Permit(false, f.capture);
+            }).when(f.ownership).acquireInitial(any());
+            tick(f);
+
+            tickUntilAttempts(f, 2, Duration.ofSeconds(5));
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aCaptureHeldByAnotherOwnerIsAskedForAgainOnlyByTheNextFullPass() throws Exception {
+        try (var f = deniedSavedSource(false)) {
+            tick(f);
+            tickUntilAttempts(f, 2, Duration.ofMillis(2500));
+            verify(f.ownership).acquireInitial(any());
+
+            makeFullPassDue(f);
+            tick(f);
+
+            verify(f.ownership, times(2)).acquireInitial(any());
+        }
+    }
+
+    @Test void aFailedSourceListReadBacksOffInsteadOfRetryingEverySecond() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            var unavailable = new AtomicBoolean();
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenAnswer(call -> {
+                if (unavailable.get()) throw new IllegalStateException("store unavailable");
+                return f.memory.artifacts().list();
+            });
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            tick(f);
+            verify(f.ownership).acquireInitial(any());
+            unavailable.set(true);
+
+            tickUntilAttempts(f, Integer.MAX_VALUE, Duration.ofMillis(4500));
+
+            // The first pass and retries about 1 and 3 s after it; without the backoff, one read per tick.
+            verify(artifacts, atMost(3)).list();
+            verify(artifacts, atLeast(2)).list();
+        }
+    }
+
+    @Test void aSourceStillBeingRetriedDoesNotHoldBackTheFullPass() throws Exception {
+        try (var f = deniedSavedSource(true)) {
+            tick(f);
+            tickUntilAttempts(f, 2, Duration.ofSeconds(5));
+            verify(f.configuration, never()).issueForSource(eq(BUSINESS), eq("added"), anyString(), anyString(), any());
+            f.memory.artifacts().create(new SourceResource("added", null, "fixture", f.source.config(), SourceMode.CDC,
+                    f.source.tables(), new Srs("added", null, null, null, true), null));
+
+            // A retry pass visits only the denied Source; the next full pass must still see the new one.
+            makeFullPassDue(f);
+            tick(f);
+
+            verify(f.configuration).issueForSource(eq(BUSINESS), eq("added"), anyString(), anyString(), any());
+        }
+    }
+
     @Test void recoveryKeepsTheFirstReaderFreeWhileWaitingForAnotherSource() throws Exception {
         try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newSingleThreadExecutor()) {
             var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
