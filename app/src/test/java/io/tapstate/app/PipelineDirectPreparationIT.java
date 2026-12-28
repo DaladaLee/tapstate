@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.adapters.mongostore.*;
 import io.tapstate.control.core.ApplyService;
 import io.tapstate.core.common.TapstateException;
@@ -205,7 +206,7 @@ class PipelineDirectPreparationIT {
                                 bounds.insertOne(new Document(originalBounds).append("largestSequence",2));
                                 assertThatThrownBy(() -> stores.log().ringInitializationBounds(oldRing)).isInstanceOf(TapstateException.class);
                             } finally {
-                                var upsert=new com.mongodb.client.model.ReplaceOptions().upsert(true);
+                                var upsert=new ReplaceOptions().upsert(true);
                                 bounds.replaceOne(boundsKey,originalBounds,upsert);bounds.replaceOne(tailKey,originalTail,upsert);
                             }
                             var roots=f.cacheDatabase.getCollection("srs_chains");var rootKey=new Document("_id",chain);var originalRoot=roots.find(rootKey).first();

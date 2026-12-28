@@ -24,6 +24,7 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.List;
 import java.util.HashMap;
@@ -33,6 +34,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /** Actual structural models are immutable and published under their original cache and capture context. */
 public final class MongoSrsModelStore implements SrsModelStore {
@@ -603,7 +605,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         var current = currentReferences(session, requireChain(session, first, facts), keys, false, facts);
         if (current.isEmpty()) { for (var key : keys) requireSnapshotReference(session, key, facts); return; }
         var references = current.orElseThrow().values();
-        var byRing = references.stream().collect(java.util.stream.Collectors.toMap(
+        var byRing = references.stream().collect(Collectors.toMap(
                 reference -> reference.model().ringName(), reference -> reference.model().key()));
         var pairs = new MongoSrsLogBounds.Pairs(byRing.keySet());
         if (facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS, pairs.ids(), requireActive)) {
@@ -751,7 +753,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         var lookup = MongoPipelineObservationRead.lookup(SystemCollections.SRS_LOG_BOUNDS, name, List.of(
                 new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
                 new Document("$limit", 2), MongoPipelineObservationRead.boundedRow()));
-        var id = new Document("$cond", java.util.Arrays.asList(
+        var id = new Document("$cond", Arrays.asList(
                 new Document("$eq", List.of(new Document("$type", "$body.ringName"), "string")),
                 new Document("$concat", List.of(prefix, "$body.ringName")), null));
         lookup.get("$lookup", Document.class).append("let", new Document("id", id));

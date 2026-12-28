@@ -5,6 +5,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.spi.store.*;
 import java.util.*;
+import java.util.stream.Collectors;
 import org.bson.Document;
 
 import static io.tapstate.adapters.mongostore.SystemCollections.*;
@@ -200,7 +201,7 @@ final class MongoPipelineObservationRead {
             models.requirePublished(control, model);
         }
         if (!loaded.keySet().equals(needed)) return false;
-        var rings = loaded.values().stream().map(SrsModel::ringName).collect(java.util.stream.Collectors.toSet());
+        var rings = loaded.values().stream().map(SrsModel::ringName).collect(Collectors.toSet());
         var pairs = new MongoSrsLogBounds.Pairs(rings);
         for (var row : rows(root, "heads")) if (!pairs.add(row)) return false;
         for (var row : rows(root, "tails")) if (!pairs.add(row)) return false;

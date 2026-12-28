@@ -11,6 +11,7 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,7 +55,7 @@ class MongoSrsLogBoundsTest {
         assertThat(pairs.add(MongoSrsLogBounds.headKey(RING).append("largestSequence", 5L))).isTrue();
         assertThat(pairs.add(MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 2L))).isTrue();
         assertThat(pairs.add(MongoSrsLogBounds.tailKey(RING).append("trimmedThrough", 2L))).isFalse();
-        assertThat(pairs.add(MongoSrsLogBounds.headKey(RING.toUpperCase(java.util.Locale.ROOT)).append("largestSequence", 5L))).isFalse();
+        assertThat(pairs.add(MongoSrsLogBounds.headKey(RING.toUpperCase(Locale.ROOT)).append("largestSequence", 5L))).isFalse();
         assertThat(pairs.complete()).isFalse();
         assertThat(pairs.bounds()).containsOnlyKeys(RING);
         assertThat(pairs.add(MongoSrsLogBounds.headKey(other).append("largestSequence", 1L))).isTrue();

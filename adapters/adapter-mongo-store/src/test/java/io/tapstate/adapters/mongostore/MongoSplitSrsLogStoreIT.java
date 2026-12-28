@@ -6,6 +6,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
@@ -25,6 +27,7 @@ import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -39,6 +42,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -232,11 +236,11 @@ class MongoSplitSrsLogStoreIT {
             var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database());
             assertThat(bounds.find().map(row -> row.getString("_id")))
                     .containsExactlyInAnyOrder(MongoSrsLogBounds.headId(RING), MongoSrsLogBounds.tailId(RING));
-            var written = new java.util.concurrent.ConcurrentLinkedQueue<String>();
-            var listener = new com.mongodb.event.CommandListener() {
-                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+            var written = new ConcurrentLinkedQueue<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
                     var command = event.getCommand();
-                    if (!(command.get(event.getCommandName()) instanceof org.bson.BsonString target)
+                    if (!(command.get(event.getCommandName()) instanceof BsonString target)
                             || !target.getValue().equals(bounds.getNamespace().getCollectionName())) return;
                     switch (event.getCommandName()) {
                         case "update", "delete" -> command.getArray(event.getCommandName() + "s").forEach(statement ->
