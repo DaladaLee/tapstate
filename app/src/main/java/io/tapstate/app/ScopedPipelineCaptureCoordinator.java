@@ -3072,8 +3072,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not read enabled SRS Sources", unavailable);
         }
-        // Right after a start the capture permit is denied until the cluster membership is committed; such a
-        // Source is tried again after 1 s, then 2, 4 and 8 s, rather than only on the next full pass.
+        // Right after a start the capture permit is denied until this member is admitted: its membership is
+        // committed and its data plane, which the cluster library recomputes on its heartbeat, agrees. Such a
+        // Source is retried between full passes, 1 s after the refusal and then with the wait doubling, so the
+        // retries land about 1, 3 and 7 s after the first refusal; the backoff resets once every Source is in.
         if (!listed) {
             if (!retrySources.isEmpty()) {
                 nextSourceRetry = now + reconcileBackoff;

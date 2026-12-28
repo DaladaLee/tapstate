@@ -73,7 +73,10 @@ final class CaptureOwnership {
         this.fenced = true;
     }
 
-    /** Whether a denied acquisition may yet be granted once this member is admitted, rather than being held elsewhere. */
+    /**
+     * Whether this member is not admitted to business work right now: no committed membership, or
+     * {@code businessEligible()} false. A refusal while this holds need not mean another owner has the capture.
+     */
     boolean admissionPending() {
         return fenced && (membership.committed() == null || !membership.businessEligible());
     }
