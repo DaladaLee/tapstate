@@ -2080,6 +2080,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ASharedCaptureStartsSoonAfterItsMemberIsAdmittedIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChangeMadeWhileTheServerWasDownCrossesSoonAfterTheRestart"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ASinkCheckpointBelongsToTheRunThatWroteItIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. restartingAPipelineRebindsItsDurableCheckpointToTheReplacementRun"
