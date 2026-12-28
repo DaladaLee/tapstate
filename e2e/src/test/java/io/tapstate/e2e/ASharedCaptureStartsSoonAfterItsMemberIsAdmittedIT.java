@@ -139,15 +139,27 @@ class ASharedCaptureStartsSoonAfterItsMemberIsAdmittedIT {
                 long until = System.nanoTime() + hold.toNanos();
                 answer.set(() -> {
                     if (System.nanoTime() - until >= 0) return admits.getAsBoolean();
-                    if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName()
-                            .equals("io.tapstate.app.ScopedPipelineCaptureCoordinator")
-                            && frame.getMethodName().equals("admitSourceLog")))) REFUSED_CAPTURE_ASKS.incrementAndGet();
+                    if (askedForTheSavedSourcesPermit()) REFUSED_CAPTURE_ASKS.incrementAndGet();
                     return false;
                 });
                 HELD_ONCE.set(true);
             } catch (ReflectiveOperationException unreachable) {
                 throw new IllegalStateException("the membership gate no longer has the data plane answer", unreachable);
             }
+        }
+
+        // The permit acquisition itself, not the admission reads admitSourceLog makes around it.
+        private static boolean askedForTheSavedSourcesPermit() {
+            return StackWalker.getInstance().walk(frames -> {
+                boolean[] seen = new boolean[2];
+                frames.forEach(frame -> {
+                    if (frame.getClassName().equals("io.tapstate.app.CaptureOwnership")
+                            && frame.getMethodName().equals("acquire")) seen[0] = true;
+                    if (frame.getClassName().equals("io.tapstate.app.ScopedPipelineCaptureCoordinator")
+                            && frame.getMethodName().equals("admitSourceLog")) seen[1] = true;
+                });
+                return seen[0] && seen[1];
+            });
         }
     }
 }
