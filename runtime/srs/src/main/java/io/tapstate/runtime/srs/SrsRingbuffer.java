@@ -3,10 +3,16 @@ package io.tapstate.runtime.srs;
 import com.hazelcast.ringbuffer.OverflowPolicy;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.splitbrainprotection.SplitBrainProtectionException;
+import io.tapstate.core.common.TapstateException;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * The per-table change ring: the in-memory hot buffer holding one mining chain's cdc changes for one
@@ -27,6 +33,8 @@ import java.util.concurrent.CompletionException;
 public final class SrsRingbuffer {
 
     private static final String NAME_PREFIX = "srs.";
+    /** The most items one ring read returns (Hazelcast's read-many limit). */
+    private static final int MAX_READ = 1000;
 
     private final Ringbuffer<SrsItem> ringbuffer;
 
@@ -109,6 +117,41 @@ public final class SrsRingbuffer {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted reading srs ring at seq " + seq, e);
+        } catch (RuntimeException raised) {
+            throw translate(raised);
+        }
+    }
+
+    /**
+     * Reads up to {@code count} changes from {@code seq} in one partition operation, never more than the ring
+     * returns in one read. A ring with a store loads a start below its head from the store within that one
+     * operation; a ring without one moves such a start to its head instead of refusing it. Either way the
+     * caller checks each returned sequence.
+     *
+     * <p>Bounded, because the ring invokes a read of many with no call timeout of its own: a read that does not
+     * answer within the stretch a source waits a refused read out fails with that refusal's code. An interrupt
+     * is restored and surfaced bare, as for {@link #readOne}. The wait is on a plain future the ring's one
+     * completes, because the ring's own future keeps a bounded wait parked through an interrupt.
+     */
+    public com.hazelcast.ringbuffer.ReadResultSet<SrsItem> readMany(long seq, int count) {
+        var read = new CompletableFuture<com.hazelcast.ringbuffer.ReadResultSet<SrsItem>>();
+        try {
+            ringbuffer.readManyAsync(seq, 1, Math.min(count, MAX_READ), null).whenComplete((result, failure) -> {
+                if (failure == null) read.complete(result);
+                else read.completeExceptionally(failure);
+            });
+            return read.get(CdcPhase.REFUSAL_BOUND_NANOS, TimeUnit.NANOSECONDS);
+        } catch (ExecutionException e) {
+            Throwable failure = e.getCause() instanceof CompletionException wrapped && wrapped.getCause() != null
+                    ? wrapped.getCause() : e.getCause();
+            if (failure instanceof RuntimeException cause) throw translate(cause);
+            throw new CompletionException(failure);
+        } catch (TimeoutException e) {
+            throw new TapstateException(CaptureError.CLUSTER_REFUSED_THE_READ, Map.of("ring", name(),
+                    "seconds", TimeUnit.NANOSECONDS.toSeconds(CdcPhase.REFUSAL_BOUND_NANOS)), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted reading srs ring from seq " + seq, e);
         } catch (RuntimeException raised) {
             throw translate(raised);
         }
