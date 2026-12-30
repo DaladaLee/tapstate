@@ -8,6 +8,7 @@ import io.tapstate.spi.store.SrsLogStore;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -136,7 +137,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         }
 
         private static String ms(long nanos) {
-            return String.format(java.util.Locale.ROOT, "%.3f", nanos / 1e6);
+            return String.format(Locale.ROOT, "%.3f", nanos / 1e6);
         }
     }
 
