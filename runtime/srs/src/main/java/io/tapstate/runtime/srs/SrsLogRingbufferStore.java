@@ -8,6 +8,7 @@ import io.tapstate.spi.store.SrsLogStore;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The hook the change ring calls to write a change down, bound to one ring. It carries no logic of its
@@ -39,6 +40,10 @@ import java.util.Objects;
  */
 final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
+    /** Benchmark only: every DUPLICATE_EVERY-th batch meets a duplicate of its last event. */
+    private static final long DUPLICATE_EVERY = 100;
+    private static final AtomicLong BATCHES = new AtomicLong();
+
     private final SrsLogStore log;
     private final String ring;
 
@@ -57,6 +62,9 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         List<SrsLogRecord> records = new ArrayList<>(items.length);
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
+        }
+        if (BATCHES.incrementAndGet() % DUPLICATE_EVERY == 0 && records.size() > 1) {
+            log.store(ring, firstItemSequence + records.size() - 1, records.getLast());
         }
         log.storeAll(ring, firstItemSequence, records);
     }
