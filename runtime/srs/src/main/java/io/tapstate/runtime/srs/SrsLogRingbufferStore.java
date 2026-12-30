@@ -6,8 +6,12 @@ import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -43,6 +47,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
     /** Benchmark only: every DUPLICATE_EVERY-th batch meets a duplicate of its last event. */
     private static final long DUPLICATE_EVERY = 100;
     private static final AtomicLong BATCHES = new AtomicLong();
+    private static final int NORMAL = 0, PREWRITE = 1, DUPLICATE = 2;
 
     private final SrsLogStore log;
     private final String ring;
@@ -63,10 +68,76 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
         }
-        if (BATCHES.incrementAndGet() % DUPLICATE_EVERY == 0 && records.size() > 1) {
+        boolean duplicate = BATCHES.incrementAndGet() % DUPLICATE_EVERY == 0 && records.size() > 1;
+        if (duplicate) {
+            long prewrite = System.nanoTime();
             log.store(ring, firstItemSequence + records.size() - 1, records.getLast());
+            AppendTimes.add(PREWRITE, System.nanoTime() - prewrite);
         }
+        long start = System.nanoTime();
         log.storeAll(ring, firstItemSequence, records);
+        AppendTimes.add(duplicate ? DUPLICATE : NORMAL, System.nanoTime() - start);
+    }
+
+    /**
+     * Benchmark only: the latency of every storeAll append (normal, the forced duplicate's prewrite, and the batch
+     * that meets the duplicate), kept in memory for this JVM and printed to stdout as one cumulative line every 5 s
+     * while it changes, so the last line of the server log holds the aggregates of the whole replay.
+     */
+    private static final class AppendTimes {
+        private static final String[] NAMES = {"normal", "prewrite", "duplicate"};
+        private static final long[][] NANOS = new long[NAMES.length][1024];
+        private static final int[] COUNTS = new int[NAMES.length];
+        private static final long JVM_START_MS = System.currentTimeMillis();
+        private static long printed;
+
+        static {
+            ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "srs-append-times");
+                thread.setDaemon(true);
+                return thread;
+            });
+            timer.scheduleAtFixedRate(AppendTimes::print, 5, 5, TimeUnit.SECONDS);
+        }
+
+        static synchronized void add(int kind, long nanos) {
+            if (COUNTS[kind] == NANOS[kind].length) NANOS[kind] = Arrays.copyOf(NANOS[kind], COUNTS[kind] * 2);
+            NANOS[kind][COUNTS[kind]++] = nanos;
+        }
+
+        private static void print() {
+            long[][] copies = new long[NAMES.length][];
+            synchronized (AppendTimes.class) {
+                long total = 0;
+                for (int count : COUNTS) total += count;
+                if (total == printed) return;
+                printed = total;
+                for (int kind = 0; kind < NAMES.length; kind++) copies[kind] = Arrays.copyOf(NANOS[kind], COUNTS[kind]);
+            }
+            StringBuilder line = new StringBuilder("SRS_APPEND_TIMES jvmStartMs=").append(JVM_START_MS)
+                    .append(" atMs=").append(System.currentTimeMillis());
+            for (int kind = 0; kind < NAMES.length; kind++) {
+                long[] values = copies[kind];
+                Arrays.sort(values);
+                long sum = 0;
+                for (long value : values) sum += value;
+                line.append(" | ").append(NAMES[kind]).append(" n=").append(values.length)
+                        .append(" sumMs=").append(ms(sum)).append(" p50Ms=").append(ms(rank(values, 0.50)))
+                        .append(" p95Ms=").append(ms(rank(values, 0.95))).append(" p99Ms=").append(ms(rank(values, 0.99)))
+                        .append(" maxMs=").append(ms(values.length == 0 ? 0 : values[values.length - 1]));
+            }
+            System.out.println(line);
+        }
+
+        /** Nearest-rank percentile of sorted values. */
+        private static long rank(long[] sorted, double quantile) {
+            if (sorted.length == 0) return 0;
+            return sorted[Math.max(0, (int) Math.ceil(quantile * sorted.length) - 1)];
+        }
+
+        private static String ms(long nanos) {
+            return String.format(java.util.Locale.ROOT, "%.3f", nanos / 1e6);
+        }
     }
 
     @Override
