@@ -337,6 +337,7 @@ public final class SrsRingReader {
             cursor++;
         }, max, ring.tailSequence());
         if (emitted > 0) onAdvance.accept(cursor - 1);
+        SrsSequenceGap.reading(ring.name(), cursor);
         return emitted;
     }
 
@@ -357,10 +358,12 @@ public final class SrsRingReader {
             cursor++;
         }
         onAdvance.accept(cursor - 1);
+        SrsSequenceGap.reading(ring.name(), cursor);
         return emitted;
     }
 
     private int drain(ObjLongConsumer<SrsItem> out, int max, long tail) {
+        SrsSequenceGap.reading(ring.name(), cursor);
         long sequence = cursor;
         long head = log == null || sequence > tail || max < 1 ? 0L : ring.headSequence();
         if (log != null && sequence <= tail && max > 0 && sequence >= head) {
