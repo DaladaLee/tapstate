@@ -246,6 +246,7 @@ public final class SrsRingReader {
 
     private SrsLogBatch readDurable(long first, int size) {
         SrsLogBatch batch = log.readBatch(ringName, first, size);
+        SrsReadDurable.read(batch.records().size());
         requireRetained(first, batch.bounds());
         for (int i = 0; i < size; i++) {
             long sequence = first + i;
