@@ -510,6 +510,7 @@ public final class MongoConnection implements AutoCloseable {
                         io.tapstate.spi.store.StoreRoundTrips.observed();
                     }
                 })
+                .addCommandListener(new SrsLoadCommandListener())
                 .applyToClusterSettings(b ->
                         b.serverSelectionTimeout(settings.serverSelectionTimeout().toMillis(), TimeUnit.MILLISECONDS));
         if (cacheProbeRollback != null) {

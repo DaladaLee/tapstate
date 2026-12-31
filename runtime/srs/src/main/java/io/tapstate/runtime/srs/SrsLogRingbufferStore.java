@@ -7,6 +7,7 @@ import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.core.lifecycle.SrsReadAheadInvalidation;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsLoadCommands;
 import io.tapstate.spi.store.SrsLogBatch;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
@@ -142,7 +143,8 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         }
         long began = System.nanoTime();
         long roundTrips;
-        try (StoreRoundTrips.Count count = StoreRoundTrips.count()) {
+        try (StoreRoundTrips.Count count = StoreRoundTrips.count();
+                SrsLoadCommands.Scope ignored = SrsLoadCommands.open()) {
             record = readsAhead && (sequence < unreadableFrom || sequence >= unreadableUntil)
                     ? readAhead(sequence) : log.load(ring, sequence).orElse(null);
             roundTrips = count.roundTrips();

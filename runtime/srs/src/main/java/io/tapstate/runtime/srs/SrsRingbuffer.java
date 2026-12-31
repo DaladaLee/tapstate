@@ -74,7 +74,9 @@ public final class SrsRingbuffer {
     public long append(SrsItem item) {
         Objects.requireNonNull(item, "item");
         try {
-            return ringbuffer.add(item);
+            long sequence = ringbuffer.add(item);
+            SrsSequenceGap.appended(name(), sequence);
+            return sequence;
         } catch (RuntimeException raised) {
             throw translate(raised);
         }
@@ -95,7 +97,9 @@ public final class SrsRingbuffer {
             throw new IllegalArgumentException("an append of no changes has no sequence to report");
         }
         try {
-            return ringbuffer.addAllAsync(items, OverflowPolicy.OVERWRITE).toCompletableFuture().join();
+            long last = ringbuffer.addAllAsync(items, OverflowPolicy.OVERWRITE).toCompletableFuture().join();
+            SrsSequenceGap.appended(name(), last);
+            return last;
         } catch (CompletionException e) {
             // The ring reports a store failure through the future. Unwrap it so the caller sees what the
             // store said rather than the plumbing that carried it -- a change the store refused is not in
