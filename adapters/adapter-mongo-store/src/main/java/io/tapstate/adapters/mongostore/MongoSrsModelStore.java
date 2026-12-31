@@ -499,7 +499,7 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
                 if (SystemCollections.SRS_MODELS.on(database).find(session,
                         new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring)).limit(1).first() != null
                         || contexts.firstOnRing(session, ring) != null
-                        || MongoSrsLogBounds.anyStored(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring)
+                        || MongoSrsLogBounds.anyStored(facts, session, database, ring)
                         || SystemCollections.SRS_EVENTS.on(database).find(session, MongoSrsLogStore.ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null
                         || SystemCollections.SRS_CHAINS.on(database).find(session, new Document("cacheIncarnation", scope.cacheIncarnation())
                                 .append("modelContextHeads.ringName", ring)).limit(1).first() != null) {
@@ -889,7 +889,7 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
         Document retained = MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_MODELS,
                 new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring), true);
         if (control == null) {
-            if (chain != null || retained != null || MongoSrsLogBounds.anyStored(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring)
+            if (chain != null || retained != null || MongoSrsLogBounds.anyStored(facts, session, database, ring)
                     || SystemCollections.SRS_EVENTS.on(database).find(session, MongoSrsLogStore.ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null) {
                 throw eventUnavailable(ring, 0, 0);
             }
