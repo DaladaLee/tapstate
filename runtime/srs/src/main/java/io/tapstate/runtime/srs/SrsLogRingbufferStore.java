@@ -9,7 +9,9 @@ import io.tapstate.spi.store.StoreRoundTrips;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The hook the change ring calls to write a change down, bound to one ring. It carries no logic of its
@@ -45,6 +47,13 @@ import java.util.Objects;
  */
 final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
+    /**
+     * Benchmark only: every DUPLICATE_EVERY-th batch append of two or more events in this process first stores the
+     * batch's last event on its own through the normal path, so the batch's own append meets a duplicate at its tail.
+     */
+    private static final long DUPLICATE_EVERY = 100;
+    private static final AtomicLong BATCHES = new AtomicLong();
+
     private final SrsLogStore log;
     private final String ring;
     private final SrsStoreStats.Ring stats;
@@ -67,8 +76,23 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
         }
+        if (records.size() < 2 || BATCHES.incrementAndGet() % DUPLICATE_EVERY != 0) {
+            log.storeAll(ring, firstItemSequence, records);
+            stats.appended(System.nanoTime() - began);
+            return;
+        }
+        long lastSequence = firstItemSequence + records.size() - 1;
+        long prewriteStart = System.nanoTime();
+        log.store(ring, lastSequence, records.getLast());
+        long prewrite = System.nanoTime() - prewriteStart;
         log.storeAll(ring, firstItemSequence, records);
-        stats.appended(System.nanoTime() - began);
+        long append = System.nanoTime() - began;
+        stats.appended(append);
+        // One line per constructed batch. appendMs is the sample this batch added to the append histogram, prewrite
+        // included, so the batch's own cost is appendMs - prewriteMs.
+        System.out.printf(Locale.ROOT,
+                "SRS_DUPLICATE_APPEND atMs=%d ring=%s firstSeq=%d size=%d appendMs=%.3f prewriteMs=%.3f%n",
+                System.currentTimeMillis(), ring, firstItemSequence, records.size(), append / 1e6, prewrite / 1e6);
     }
 
     @Override
