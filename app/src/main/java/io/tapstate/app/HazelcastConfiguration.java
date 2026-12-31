@@ -107,7 +107,7 @@ class HazelcastConfiguration {
      * primary guard against overwriting an unread change, so this is a coarse single-node default rather
      * than a tuned figure.
      */
-    private static final int SRS_RING_CAPACITY = 1024;
+    private static final int SRS_RING_CAPACITY = 8192;
 
     @Bean(destroyMethod = "shutdown")
     HazelcastInstance hazelcastMember(HazelcastProperties properties, ClusterProperties clusterProperties,
