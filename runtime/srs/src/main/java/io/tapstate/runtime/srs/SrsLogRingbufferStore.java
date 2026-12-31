@@ -2,6 +2,7 @@ package io.tapstate.runtime.srs;
 
 import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.spi.capture.SourcePosition;
+import io.tapstate.spi.store.SrsLoadCommands;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.StoreRoundTrips;
@@ -75,7 +76,8 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         long began = System.nanoTime();
         Object item;
         long roundTrips;
-        try (StoreRoundTrips.Count count = StoreRoundTrips.count()) {
+        try (StoreRoundTrips.Count count = StoreRoundTrips.count();
+                SrsLoadCommands.Scope ignored = SrsLoadCommands.open()) {
             item = log.load(ring, sequence).map(SrsLogRingbufferStore::toItem).orElse(null);
             roundTrips = count.roundTrips();
         }
