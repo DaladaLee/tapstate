@@ -99,6 +99,10 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
     /** The range of a batch that failed on an unreadable record, read exactly until a write lands in it. */
     private long unreadableFrom = -1L;
     private long unreadableUntil = -1L;
+    // Benchmark only, for SrsReadAheadProbe: what happened since this store's last batch append.
+    private boolean readAheadSinceAppend;
+    private boolean readExactSinceAppend;
+    private boolean droppedByWrite;
 
     SrsLogRingbufferStore(SrsLogStore log, String ring, SrsStoreStats.Ring stats, boolean readsAhead) {
         this.log = Objects.requireNonNull(log, "log");
@@ -124,20 +128,31 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
         }
+        droppedByWrite = false;
         try {
             log.storeAll(ring, firstItemSequence, records);
         } finally {
             written(firstItemSequence, firstItemSequence + items.length - 1L);
         }
-        stats.appended(System.nanoTime() - began);
+        long appended = System.nanoTime() - began;
+        stats.appended(appended);
+        SrsReadAheadProbe.appended(droppedByWrite, readAheadSinceAppend, readExactSinceAppend, appended);
+        readAheadSinceAppend = false;
+        readExactSinceAppend = false;
     }
 
     @Override
     public Object load(long sequence) {
+        long lookedUp = System.nanoTime();
         ReadAhead held = readAhead;
         SrsLogRecord record = held == null ? null : held.at(sequence);
         if (record != null) {
-            log.checkActive(ring);
+            long hitRoundTrips;
+            try (StoreRoundTrips.Count hitCount = StoreRoundTrips.count()) {
+                log.checkActive(ring);
+                hitRoundTrips = hitCount.roundTrips();
+            }
+            SrsReadAheadProbe.hit(hitRoundTrips, System.nanoTime() - lookedUp);
             stats.readAhead().hit(held.serve(sequence));
             return toItem(record);
         }
@@ -146,7 +161,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         try (StoreRoundTrips.Count count = StoreRoundTrips.count();
                 SrsLoadCommands.Scope ignored = SrsLoadCommands.open()) {
             record = readsAhead && (sequence < unreadableFrom || sequence >= unreadableUntil)
-                    ? readAhead(sequence) : log.load(ring, sequence).orElse(null);
+                    ? readAhead(sequence) : loadExact(sequence);
             roundTrips = count.roundTrips();
         }
         stats.loaded(roundTrips, System.nanoTime() - began);
@@ -159,7 +174,8 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         release();
         long began = System.nanoTime();
         SrsLogBatch batch;
-        try {
+        readAheadSinceAppend = true;
+        try (SrsLoadCommands.Kind ignored = SrsLoadCommands.kind("readAhead")) {
             batch = log.readBatch(ring, sequence, READ_AHEAD_RECORDS);
         } catch (TapstateException failure) {
             if (!UNREADABLE_RECORD.contains(failure.code())) {
@@ -177,6 +193,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         read.serve(sequence);
         stats.readAhead().unused(read.leftOutBytes, false);
         readAhead = read;
+        SrsReadAheadProbe.held(read.heldBytes);
         stats.readAhead().kept(read.prefetched(), read.heldBytes);
         return read.at(sequence);
     }
@@ -184,7 +201,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
     /** Reads the requested record on its own after its batch failed; a failure of its own carries the batch's. */
     private SrsLogRecord exactAfter(long sequence, TapstateException batchFailure) {
         try {
-            return log.load(ring, sequence).orElse(null);
+            return loadExact(sequence);
         } catch (RuntimeException exact) {
             if (exact != batchFailure) {
                 exact.addSuppressed(batchFailure);
@@ -193,15 +210,25 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         }
     }
 
+    /** Benchmark only: the log's exact read, marked for SrsLoadCommands and SrsReadAheadProbe. */
+    private SrsLogRecord loadExact(long sequence) {
+        readExactSinceAppend = true;
+        try (SrsLoadCommands.Kind ignored = SrsLoadCommands.kind("exact")) {
+            return log.load(ring, sequence).orElse(null);
+        }
+    }
+
     private void release() {
         ReadAhead held = readAhead;
         if (held != null) {
             readAhead = null;
+            SrsReadAheadProbe.held(-held.heldBytes);
             stats.readAhead().unused(held.unservedBytes(), true);
         }
     }
 
     private void written(long first, long last) {
+        long checked = System.nanoTime();
         if (first < unreadableUntil && last >= unreadableFrom) {
             unreadableFrom = -1L;
             unreadableUntil = -1L;
@@ -209,9 +236,12 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         ReadAhead held = readAhead;
         if (held != null && held.overlaps(first, last)) {
             readAhead = null;
+            droppedByWrite = true;
+            SrsReadAheadProbe.held(-held.heldBytes);
             stats.readAhead().invalidated(SrsReadAheadInvalidation.WRITE);
             stats.readAhead().unused(held.unservedBytes(), true);
         }
+        SrsReadAheadProbe.writeChecked(System.nanoTime() - checked);
     }
 
     @Override
