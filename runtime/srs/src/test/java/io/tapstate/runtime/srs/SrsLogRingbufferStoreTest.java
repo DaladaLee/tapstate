@@ -13,13 +13,14 @@ import com.hazelcast.jet.core.JobStatus;
 import com.hazelcast.jet.core.Vertex;
 import com.hazelcast.jet.core.processor.Processors;
 import com.hazelcast.jet.core.processor.SinkProcessors;
+import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.capture.SourcePosition;
-import io.tapstate.spi.store.SrsLogBatch;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
@@ -34,10 +35,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableMap;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,7 +56,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("writes a change down before it is in the ring, so the ring never holds an unwritten one")
     void writesThroughBeforeAdmitting() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             member.getRingbuffer(RING).add(item("a", 1L));
 
@@ -71,7 +71,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("keeps the changes when the member holding the ring goes away")
     void changesOutliveTheMember() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             member.getRingbuffer(RING).add(item("a", 1L));
             member.getRingbuffer(RING).add(item("b", 2L));
@@ -98,7 +98,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("writes a run of changes in one act rather than one call per change")
     void writesARunInOneAct() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             member.getRingbuffer(RING).addAllAsync(
                     List.of(item("a", 1L), item("b", 2L), item("c", 3L)),
@@ -116,7 +116,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("carries a change with no position through unchanged")
     void carriesAnAbsentPosition() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             member.getRingbuffer(RING).add(new SrsItem(null, Op.INSERT, 5L, null, Map.of("id", 1), 0L));
 
@@ -127,7 +127,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("carries the capture owner generation through the ring store and its serializer")
     void carriesTheCaptureFenceThroughTheDurableRecord() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         WorkloadClaimFence fence = new WorkloadClaimFence(
                 new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "capture-orders"),
                 new WorkloadOwner("node-a", "boot-a"), 3, 0, 2);
@@ -153,7 +153,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("serves a change the ring has overwritten from the record, which is the ring's contract")
     void readsBackAChangeTheRingNoLongerHolds() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             for (int i = 0; i < CAPACITY * 2; i++) {
                 member.getRingbuffer(RING).add(item("change-" + i, i));
@@ -206,7 +206,7 @@ class SrsLogRingbufferStoreTest {
     @Test
     @DisplayName("a rebuilt ring serves a sequence below its head from the record rather than failing it")
     void readsBackWhatWasWrittenBeforeTheMemberWentAway() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             member.getRingbuffer(RING).add(item("before-the-restart", 1L));
             member.getRingbuffer(RING).add(item("also-before", 2L));
@@ -236,7 +236,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aRestartReplaysTheUnconfirmedHighEvenWhenMailConfirmedAndTheReadCursorRanAhead() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         String rootRing = "srs.shared.support_case";
         String mailRing = "srs.shared.emailmessage";
         Progress progress = new Progress();
@@ -283,7 +283,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aDurableReaderRefusesAHoleInsteadOfAdvancingOverIt() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             new SrsRingbuffer(member.getRingbuffer(RING)).appendAll(
                     List.of(change("low", "Low", 5L), change("high", "High", 5L),
@@ -306,7 +306,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void trimmingExactlyThroughConfirmationAllowsRecoveryAndTrimmingPastItRefusesRecovery() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> new SrsRingbuffer(member.getRingbuffer(RING)).appendAll(
                 List.of(change("low", "Low", 4L), change("high", "High", 4L),
                         change("last", "Medium", 4L))));
@@ -329,7 +329,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void queriesTheDurableBoundaryOncePerNonemptyHotBatch() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
@@ -352,7 +352,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aRunOverwrittenAfterItsHeadCheckIsDeliveredWithoutLossOrReordering() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             List<SrsItem> written = new ArrayList<>();
@@ -385,7 +385,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void runningHotReaderStopsBeforeDeliveringARecordTrimmedFromTheDurableLog() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
@@ -413,7 +413,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aConfirmationTrimmedBetweenBoundsAndVerificationStillResumesTheUnreadSuffix() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("low", "Low", 4L), change("high", "High", 4L),
@@ -432,7 +432,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void trimmingTheUnreadSuffixDuringConfirmationVerificationStillRefusesRecovery() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("low", "Low", 4L), change("high", "High", 4L)));
@@ -446,7 +446,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void timeStartUsesRetiredEvidenceEvenWhenTheLogIsEmpty() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L)));
@@ -466,7 +466,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aMissingRetainedConfirmationIsNeverTreatedAsAnAlreadyTrimmedPrefix() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.appendAll(List.of(change("low", "Low", 4L), change("high", "High", 4L)));
@@ -480,7 +480,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aRecordWithNoOriginalGenerationCannotBeReplayedAfterRestart() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> member.getRingbuffer(RING).add(item("legacy", 1L)));
 
         withMember(log, member -> {
@@ -492,7 +492,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aFullyTrimmedLogRetainsItsSequenceAndRecoveryTailsTheNextGeneration() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> new SrsRingbuffer(member.getRingbuffer(RING)).appendAll(
                 List.of(change("low", "Low", 4L), change("high", "High", 4L))));
         log.trim(RING, 1L);
@@ -512,7 +512,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void anInstantStartSearchesTheRetainedLogBelowTheRebuiltHotHead() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> new SrsRingbuffer(member.getRingbuffer(RING)).appendAll(List.of(
                 new SrsItem(new SourcePosition("a"), Op.UPDATE, 10L, null,
                         Map.of("priority", "Low"), 0L, null, 4L),
@@ -535,7 +535,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aRetainedConfirmationMustNameTheOriginalGenerationAndToken() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.append(change("low", "Low", 4L));
@@ -550,7 +550,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void aFirstArrivalMarkerIsNotRelabelledAsAConfirmation() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> {
             SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
             ring.append(change("before-joining", "Low", 4L));
@@ -564,7 +564,7 @@ class SrsLogRingbufferStoreTest {
 
     @Test
     void replayAfterANewSnapshotKeepsTheOldValueOlderThanTheSnapshot() {
-        RecordingLog log = new RecordingLog();
+        RecordingSrsLog log = new RecordingSrsLog();
         withMember(log, member -> member.getRingbuffer(RING).add(change("old-low", "Low", 4L)));
 
         withMember(log, member -> {
@@ -578,6 +578,336 @@ class SrsLogRingbufferStoreTest {
             assertThat(out).containsExactly("null|High|8:" + SourceOrder.SNAPSHOT_SEQ, "old-low|Low|4:0");
             assertThat(new SourceOrder(4L, 0L)).isLessThan(SourceOrder.snapshotRow(8L));
         });
+    }
+
+    @Test
+    void anAppendPastTheBatchKeepsItAndTheReadsItCoversCostTheLogNothing() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+
+        assertThat(token(store.load(0L))).isEqualTo("change-0");
+        store.storeAll(10L, changes("change-", 10, 3));
+        for (long sequence = 1L; sequence < 10L; sequence++) {
+            assertThat(token(store.load(sequence))).isEqualTo("change-" + sequence);
+        }
+        assertThat(log.batchStarts).as("one batch read answers the ten reads").containsExactly(0L);
+        assertThat(log.loadCalls).isZero();
+    }
+
+    @Test
+    void aLateDuplicateRedoneOverTheBatchIsReadBackRatherThanServedFromIt() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        store.load(0L);
+
+        // The duplicate-key redo rewrites the whole run it retried, here with different content.
+        store.storeAll(4L, changes("redo-", 4, 3));
+        assertThat(token(store.load(5L))).isEqualTo("redo-5");
+        store.store(8L, change("single-8", "High", 4L));
+        assertThat(token(store.load(8L))).isEqualTo("single-8");
+        assertThat(log.batchStarts).containsExactly(0L, 5L, 8L);
+    }
+
+    @Test
+    void aWriteThatFailsAfterLandingStillDropsTheBatchItOverlaps() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        store.load(0L);
+
+        log.afterNextWrite = new IllegalStateException("commit outcome unknown");
+        assertThatThrownBy(() -> store.storeAll(4L, changes("landed-", 4, 2))).isInstanceOf(IllegalStateException.class);
+        assertThat(token(store.load(4L))).as("the failed write landed, so the ring's retry will redo it").isEqualTo("landed-4");
+    }
+
+    @Test
+    void aRequestOutsideTheBatchReadsOneBatchPerRingFromTheRequestedSequence() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 250));
+
+        for (long sequence : new long[] {0L, 99L, 100L, 150L, 50L}) {
+            assertThat(token(store.load(sequence))).isEqualTo("change-" + sequence);
+        }
+        assertThat(log.batchStarts).as("100 is past the first batch, and 50 is no longer held")
+                .containsExactly(0L, 100L, 50L);
+        assertThat(log.storeAllCalls).as("reading a batch writes nothing back").isOne();
+        assertThat(log.storeCalls).isZero();
+    }
+
+    @Test
+    void aBatchKeepsNoMoreRowPayloadThanItsLimitButAlwaysTheRequestedRecord() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        String quarter = "x".repeat((int) (SrsLogRingbufferStore.READ_AHEAD_BYTES / 4));
+        String whole = quarter.repeat(5);
+        List<SrsItem> wide = new ArrayList<>();
+        for (int i = 0; i < 6; i++) wide.add(new SrsItem(new SourcePosition("wide-" + i), Op.INSERT, 1L, null,
+                Map.of("blob", i == 4 ? whole : quarter), 0L, null, 4L));
+        store.storeAll(0L, wide.toArray());
+
+        for (long sequence = 0L; sequence < 6L; sequence++) {
+            assertThat(token(store.load(sequence))).isEqualTo("wide-" + sequence);
+        }
+        assertThat(log.batchStarts).as("three quarters fit, a record over the limit on its own is still served")
+                .containsExactly(0L, 3L, 4L, 5L);
+    }
+
+    @Test
+    void aMissingSequenceStaysMissingWhileTheRecordsAroundItAreServed() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 5));
+        log.rings.get(RING).remove(2L);
+
+        assertThat(token(store.load(1L))).isEqualTo("change-1");
+        assertThat(store.load(2L)).isNull();
+        assertThat(token(store.load(3L))).isEqualTo("change-3");
+        assertThat(log.batchStarts).as("a hole is read again, never answered from the batch").containsExactly(1L, 2L);
+        assertThat(log.loadCalls).isZero();
+    }
+
+    @Test
+    void anUnreadableLaterRecordIsReadAroundExactlyUntilAWriteLandsInItsBatchsRange() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        log.unreadable = 5L;
+
+        assertThat(token(store.load(0L))).isEqualTo("change-0");
+        assertThat(token(store.load(1L))).as("read on its own, as the batch around it failed").isEqualTo("change-1");
+        assertThat(log.batchStarts).containsExactly(0L);
+        assertThat(log.loadCalls).isEqualTo(2);
+        assertThatThrownBy(() -> store.load(5L)).isInstanceOfSatisfying(TapstateException.class, fault -> {
+            assertThat(fault.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(fault.getSuppressed()).isEmpty();
+        });
+
+        log.unreadable = null;
+        store.storeAll(10L, changes("change-", 10, 1));
+        assertThat(token(store.load(2L))).isEqualTo("change-2");
+        assertThat(log.batchStarts).as("a write in the range reads ahead again").containsExactly(0L, 2L);
+    }
+
+    @Test
+    void aRequestedRecordThatIsUnreadableTooRaisesItsOwnFaultCarryingTheBatchs() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        log.unreadable = 3L;
+
+        assertThatThrownBy(() -> store.load(3L)).isInstanceOfSatisfying(TapstateException.class, fault -> {
+            assertThat(fault.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(fault.getSuppressed()).singleElement().isInstanceOfSatisfying(TapstateException.class,
+                    batch -> assertThat(batch.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+    }
+
+    @Test
+    void aRefusedReadRaisesTheLogsFaultAndServesNothingReadBeforeIt() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        store.load(0L);
+
+        TapstateException fenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        log.refusal = fenced;
+        assertThatThrownBy(() -> store.load(20L)).isSameAs(fenced);
+        assertThatThrownBy(() -> store.load(1L)).as("the batch was dropped by the read that failed").isSameAs(fenced);
+        assertThat(log.loadCalls).as("a refusal is not a bad record, so nothing is read on its own").isZero();
+    }
+
+    @Test
+    void aKeptRecordIsNotServedOnceTheLogRefusesThisProcessItsReads() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 10));
+        store.load(0L);
+
+        TapstateException closed = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        log.inactive = closed;
+        assertThatThrownBy(() -> store.load(1L)).isSameAs(closed);
+        assertThat(log.batchStarts).containsExactly(0L);
+    }
+
+    @Test
+    void aStoreWithoutReadAheadReadsEachRecordOnItsOwn() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = new SrsLogRingbufferStoreFactory(log).withoutReadAhead()
+                .newRingbufferStore(RING, new Properties());
+        store.storeAll(0L, changes("change-", 0, 10));
+
+        for (long sequence = 0L; sequence < 3L; sequence++) {
+            assertThat(token(store.load(sequence))).isEqualTo("change-" + sequence);
+        }
+        assertThat(log.batchStarts).isEmpty();
+        assertThat(log.loadCalls).isEqualTo(3);
+    }
+
+    @Test
+    void anExpiryBeforeTheBatchIsReadLeavesWhatAnExactReadWouldFind() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        store.storeAll(0L, changes("change-", 0, 6));
+        log.trimOnNextBatch = 1L;
+
+        assertThat(store.load(0L)).isNull();
+        assertThat(token(store.load(2L))).isEqualTo("change-2");
+        assertThat(log.batchStarts).containsExactly(0L);
+    }
+
+    @Test
+    void readAheadKeepsEachRecordsOriginalEpochSchemaAndFenceAcrossANewGeneration() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        RingbufferStore<Object> store = store(log);
+        WorkloadClaimFence original = fence(3L);
+        WorkloadClaimFence next = fence(4L);
+        store.storeAll(0L, new Object[] {generation("old-0", 4L, 0L, original), generation("old-1", 4L, 0L, original)});
+        store.load(0L);
+
+        store.storeAll(2L, new Object[] {generation("new-2", 5L, 1L, next)});
+        SrsItem kept = (SrsItem) store.load(1L);
+        assertThat(List.of(kept.epoch(), kept.schemaVer())).containsExactly(4L, 0L);
+        assertThat(kept.captureFence()).isEqualTo(original);
+        SrsItem newer = (SrsItem) store.load(2L);
+        assertThat(List.of(newer.epoch(), newer.schemaVer())).containsExactly(5L, 1L);
+        assertThat(newer.captureFence()).isEqualTo(next);
+        assertThat(log.batchStarts).containsExactly(0L, 2L);
+    }
+
+    @Test
+    void aRestartedMemberReadsTheLogRatherThanThePreviousMembersBatch() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(run("change-", 0, 2 * CAPACITY));
+            assertThat(ring.readOne(1L).srcPos().token()).isEqualTo("change-1");
+        });
+        // Written while no member holds the ring, as a later owner or a CACHE history reset would.
+        log.storeAll(RING, 2L, List.of(record("after-restart-2")));
+
+        withMember(log, member -> {
+            SrsRingbuffer rebuilt = new SrsRingbuffer(member.getRingbuffer(RING));
+            assertThat(rebuilt.headSequence()).as("the rebuilt ring numbers on from the log").isEqualTo(2L * CAPACITY);
+            assertThat(rebuilt.readOne(2L).srcPos().token()).isEqualTo("after-restart-2");
+        });
+    }
+
+    @Test
+    void aBatchReadAheadAcrossReaderBatchesServesEachAfterItsOwnRetentionCheck() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(run("change-", 0, 4));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            // Every run read is overtaken by a full ring of appends, so each reader batch loads below the head.
+            reader.beforeRunRead = start -> ring.appendAll(run("later-", 0, CAPACITY));
+            List<String> delivered = new ArrayList<>();
+
+            assertThat(reader.fill((item, sequence) -> delivered.add(item.srcPos().token()), 4)).isEqualTo(4);
+            assertThat(reader.fill((item, sequence) -> delivered.add(item.srcPos().token()), 4)).isEqualTo(4);
+            assertThat(delivered).containsExactly("change-0", "change-1", "change-2", "change-3",
+                    "later-0", "later-1", "later-2", "later-3");
+            assertThat(log.batchStarts).as("the second reader batch was served from the first one's read").containsExactly(0L);
+            assertThat(log.trimmedThroughCalls).as("still one retention check per reader batch").isEqualTo(2);
+        });
+    }
+
+    @Test
+    void aTrimBetweenReaderBatchesRefusesTheNextOneThoughItsRecordsWereReadAhead() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(run("change-", 0, 4));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            reader.beforeRunRead = start -> ring.appendAll(run("later-", 0, CAPACITY));
+            List<Long> delivered = new ArrayList<>();
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 4)).isEqualTo(4);
+
+            log.trim(RING, 4L);
+            assertExpired(() -> reader.fill((item, sequence) -> delivered.add(sequence), 4), 4L);
+            assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+            assertThat(log.batchStarts).containsExactly(0L);
+        });
+    }
+
+    @Test
+    void aTrimInsideAReaderBatchIsServedFromTheReadAheadAndTheNextBatchIsRefused() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(run("change-", 0, 4));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            reader.beforeRunRead = start -> ring.appendAll(run("later-", 0, CAPACITY));
+            // The batch is read, then the log trims past this reader batch before the rest of it is served.
+            log.whileNextBatchReads = () -> log.trim(RING, 4L);
+            List<Long> delivered = new ArrayList<>();
+
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 4)).isEqualTo(4);
+            assertThat(log.load(RING, 1L)).as("already trimmed when it was served").isEmpty();
+            assertExpired(() -> reader.fill((item, sequence) -> delivered.add(sequence), 4), 4L);
+            assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+        });
+    }
+
+    @Test
+    void aChainIsolatedAfterItsBatchWasReadIsRefusedAtTheReadersNextBatch() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(run("change-", 0, 4));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            reader.beforeRunRead = start -> ring.appendAll(run("later-", 0, CAPACITY));
+            TapstateException isolated = new TapstateException(IoError.CAPTURE_STATE_REBUILD_REQUIRED, Map.of(), null);
+            boolean[] isolation = {false};
+            SrsEventModelVerifier.Batch verifier = (items, first) -> {
+                if (isolation[0]) throw isolated;
+            };
+            List<Long> delivered = new ArrayList<>();
+
+            assertThat(reader.fill(verifier, (item, sequence) -> delivered.add(sequence), 4)).isEqualTo(4);
+            isolation[0] = true;
+            log.refusal = isolated;
+            assertThatThrownBy(() -> reader.fill(verifier, (item, sequence) -> delivered.add(sequence), 4))
+                    .isSameAs(isolated);
+            assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+            assertThat(log.batchStarts).as("the refused batch came from the read-ahead, not the log").containsExactly(0L);
+        });
+    }
+
+    private static RingbufferStore<Object> store(SrsLogStore log) {
+        return new SrsLogRingbufferStoreFactory(log).newRingbufferStore(RING, new Properties());
+    }
+
+    /** Changes named {@code prefix} and their sequence, for a ring that numbers them from {@code first}. */
+    private static List<SrsItem> run(String prefix, int first, int count) {
+        List<SrsItem> items = new ArrayList<>(count);
+        for (int i = first; i < first + count; i++) items.add(change(prefix + i, "High", 4L));
+        return items;
+    }
+
+    private static Object[] changes(String prefix, int first, int count) {
+        return run(prefix, first, count).toArray();
+    }
+
+    private static String token(Object item) {
+        return ((SrsItem) item).srcPos().token();
+    }
+
+    private static SrsLogRecord record(String token) {
+        return new SrsLogRecord(token, Op.UPDATE, 1L, Map.of("priority", "Low"), Map.of("priority", "High"), 0L, null, 4L);
+    }
+
+    private static SrsItem generation(String token, long epoch, long schemaVer, WorkloadClaimFence fence) {
+        return new SrsItem(new SourcePosition(token), Op.UPDATE, 1L, Map.of("priority", "Low"),
+                Map.of("priority", "High"), schemaVer, fence, epoch);
+    }
+
+    private static WorkloadClaimFence fence(long claimGeneration) {
+        return new WorkloadClaimFence(new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "capture-orders"),
+                new WorkloadOwner("node-a", "boot-a"), claimGeneration, 0, 2);
     }
 
     private static void assertExpired(Runnable operation, long sequence) {
@@ -692,84 +1022,6 @@ class SrsLogRingbufferStoreTest {
             body.accept(member);
         } finally {
             member.getLifecycleService().terminate();
-        }
-    }
-
-    /** A change log in memory that also counts which of its two write paths the ring took. */
-    private static final class RecordingLog implements SrsLogStore {
-
-        private final Map<String, NavigableMap<Long, SrsLogRecord>> rings = new ConcurrentHashMap<>();
-        private final Map<String, Long> largest = new ConcurrentHashMap<>();
-        private final Map<String, Long> trimmed = new ConcurrentHashMap<>();
-        private int storeCalls;
-        private int storeAllCalls;
-        private volatile int readBatchCalls;
-        private volatile int loadCalls;
-        private int trimmedThroughCalls;
-        private Long trimOnNextBatch;
-        private SrsLogBounds reportedBounds;
-
-        @Override
-        public void store(String ring, long seq, SrsLogRecord record) {
-            storeCalls++;
-            rings.computeIfAbsent(ring, name -> new ConcurrentSkipListMap<>()).put(seq, record);
-            largest.merge(ring, seq, Math::max);
-        }
-
-        @Override
-        public void storeAll(String ring, long firstSeq, List<SrsLogRecord> records) {
-            storeAllCalls++;
-            long seq = firstSeq;
-            for (SrsLogRecord record : records) {
-                rings.computeIfAbsent(ring, name -> new ConcurrentSkipListMap<>()).put(seq++, record);
-            }
-            if (!records.isEmpty()) {
-                largest.merge(ring, seq - 1L, Math::max);
-            }
-        }
-
-        @Override
-        public Optional<SrsLogRecord> load(String ring, long seq) {
-            loadCalls++;
-            NavigableMap<Long, SrsLogRecord> entries = rings.get(ring);
-            return entries == null ? Optional.empty() : Optional.ofNullable(entries.get(seq));
-        }
-
-        @Override
-        public long largestSequence(String ring) {
-            return largest.getOrDefault(ring, -1L);
-        }
-
-        @Override
-        public SrsLogBounds bounds(String ring) {
-            if (reportedBounds != null) return reportedBounds;
-            return new SrsLogBounds(largestSequence(ring), trimmed.getOrDefault(ring, -1L));
-        }
-
-        @Override
-        public long trimmedThrough(String ring) {
-            trimmedThroughCalls++;
-            return bounds(ring).trimmedThrough();
-        }
-
-        @Override
-        public SrsLogBatch readBatch(String ring, long firstSeq, int maxSize) {
-            readBatchCalls++;
-            Long cut = trimOnNextBatch;
-            trimOnNextBatch = null;
-            if (cut != null) trim(ring, cut);
-            NavigableMap<Long, SrsLogRecord> records = rings.get(ring);
-            return new SrsLogBatch(bounds(ring), records == null ? Map.of()
-                    : records.subMap(firstSeq, true, firstSeq + maxSize, false));
-        }
-
-        @Override
-        public void trim(String ring, long throughSeq) {
-            trimmed.merge(ring, Math.min(throughSeq, largestSequence(ring)), Math::max);
-            NavigableMap<Long, SrsLogRecord> entries = rings.get(ring);
-            if (entries != null) {
-                entries.headMap(throughSeq, true).clear();
-            }
         }
     }
 }

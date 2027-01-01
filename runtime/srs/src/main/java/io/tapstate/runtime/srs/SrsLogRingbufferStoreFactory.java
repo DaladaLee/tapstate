@@ -19,6 +19,9 @@ import java.util.Properties;
  * store an array that is not of the item type, and a store declared over that type dies on every batch
  * write.
  *
+ * <p>Its stores read ahead only for a ring without a backup, the one case where a ring's store is its only
+ * writer; a ring with one is given {@link #withoutReadAhead()} where its backups are configured.
+ *
  * <p>The factory also holds the member's {@link SrsStoreStats}, which every store it builds records into. It
  * is the one object that is in the member's configuration before the member exists and reachable from the
  * running member afterwards, through the ring's configuration.
@@ -26,10 +29,25 @@ import java.util.Properties;
 public final class SrsLogRingbufferStoreFactory implements RingbufferStoreFactory<Object> {
 
     private final SrsLogStore log;
+    private final boolean readsAhead;
     private final SrsStoreStats stats = new SrsStoreStats();
 
     public SrsLogRingbufferStoreFactory(SrsLogStore log) {
+        this(log, true);
+    }
+
+    private SrsLogRingbufferStoreFactory(SrsLogStore log, boolean readsAhead) {
         this.log = Objects.requireNonNull(log, "log");
+        this.readsAhead = readsAhead;
+    }
+
+    /**
+     * A factory over the same log whose stores read each record back on its own. For a ring with a backup: the
+     * backup keeps a store of its own that the owner's writes never reach, so what it read ahead while it owned the
+     * ring could be served stale once it is promoted again.
+     */
+    public SrsLogRingbufferStoreFactory withoutReadAhead() {
+        return new SrsLogRingbufferStoreFactory(log, false);
     }
 
     /** The capture checkpoint and the ring must use the same member-local durable backend. */
@@ -44,6 +62,6 @@ public final class SrsLogRingbufferStoreFactory implements RingbufferStoreFactor
 
     @Override
     public RingbufferStore<Object> newRingbufferStore(String name, Properties properties) {
-        return new SrsLogRingbufferStore(log, name, stats.ring(name));
+        return new SrsLogRingbufferStore(log, name, stats.ring(name), readsAhead);
     }
 }

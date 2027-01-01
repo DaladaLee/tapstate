@@ -70,6 +70,14 @@ public interface SrsLogStore {
         return new SrsLogBounds(largestSequence(ring), -1L);
     }
 
+    /**
+     * Refuses, without a round trip, a read this process may no longer serve, such as one after its store binding
+     * closed. A ring's store calls it before serving a record it read earlier. Changes recorded in the store, such
+     * as an isolated chain, are not seen here; the consumer's batch verification refuses those.
+     */
+    default void checkActive(String ring) {
+    }
+
     /** Refreshes the durable trim boundary before serving a non-empty hot batch. */
     default long trimmedThrough(String ring) { return bounds(ring).trimmedThrough(); }
 

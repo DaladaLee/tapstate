@@ -164,6 +164,8 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "routeHandoffKeepsTheDirectAckWhenTheSharedBoundaryWasTrimmed"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "routeHandoffKeepsTheDirectAckWhenTheSharedIndexIsUnavailable"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "replicaMappingAndPendingWriteSurviveReopeningTheStore"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "aBatchReadFailsOnAnUnreadableRecordLikeAnExactReadOfItWhileTheRecordsBeforeItStayReadable"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "theCheckBeforeServingAReadAheadRecordSendsNoCommandAndRefusesOnceTheBindingCloses"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "replicaJobPlacementUpgradesOnlyAfterDrainingTheOriginalWriter"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "cacheRetirementCannotCommitBetweenReplicaAdmissionAndWriteIntent"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSrsStoresIT", "method": "replicaLookupUsesOriginalGenerationAndAllIndexedMatches"},

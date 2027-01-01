@@ -10,6 +10,7 @@ import com.hazelcast.config.MapStoreConfig;
 import com.hazelcast.config.RingbufferConfig;
 import com.hazelcast.config.RingbufferStoreConfig;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.runtime.engine.join.JoinMaps;
 import io.tapstate.runtime.engine.nest.DurableNestDeadLetter;
@@ -24,6 +25,8 @@ import io.tapstate.spi.store.KeyedStateStore;
 import io.tapstate.spi.store.NestDeadLetterStore;
 import io.tapstate.spi.store.SchemaVersion;
 import io.tapstate.spi.store.SrsMeta;
+import io.tapstate.spi.store.SrsLogBatch;
+import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.SrsMetaStore;
@@ -38,6 +41,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Optional;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -460,6 +464,29 @@ class HazelcastMemberTest {
     }
 
     @Test
+    void aClusteredChangeRingsStoreReadsEachRecordBackOnItsOwnWhileASingleMembersReadsAhead() {
+        CountingLogStore log = new CountingLogStore();
+        Config config = HazelcastConfiguration.memberConfig(
+                new HazelcastProperties(), null, NestSettings.defaults(), log);
+        ringStore(config).load(0L);
+        assertThat(List.of(log.batches, log.loads)).as("a ring with no backup reads ahead").containsExactly(1, 0);
+
+        ClusterProperties cluster = new ClusterProperties();
+        cluster.setProfile(ClusterProperties.Profile.PRODUCTION_HA);
+        HazelcastConfiguration.configureClusterProtection(config, new ClusterMembershipGate(cluster));
+        ringStore(config).load(0L);
+        ringStore(config).load(1L);
+        assertThat(List.of(log.batches, log.loads))
+                .as("a backup keeps a store no write reaches, so a ring with one must not read ahead")
+                .containsExactly(1, 2);
+    }
+
+    private static RingbufferStore<Object> ringStore(Config config) {
+        return ((SrsLogRingbufferStoreFactory) config.getRingbufferConfig("srs.*").getRingbufferStoreConfig()
+                .getFactoryImplementation()).newRingbufferStore("srs.mc-1.orders", new Properties());
+    }
+
+    @Test
     void memberConfigLeavesTheChangeRingUnbackedWhenThereIsNoChangeLog() {
         // A member with no store runs on the ring alone, and that shape has to be reached by there being
         // no store to put behind it -- never by one wired in that writes nowhere, which would report a
@@ -827,6 +854,42 @@ class HazelcastMemberTest {
         @Override
         public Optional<SrsLogRecord> load(String ring, long seq) {
             return Optional.empty();
+        }
+
+        @Override
+        public long largestSequence(String ring) {
+            return -1;
+        }
+
+        @Override
+        public void trim(String ring, long throughSeq) {
+        }
+    }
+
+    /** A change log holding nothing, which counts how the ring's store asked it for records. */
+    private static final class CountingLogStore implements SrsLogStore {
+
+        private int batches;
+        private int loads;
+
+        @Override
+        public void store(String ring, long seq, SrsLogRecord record) {
+        }
+
+        @Override
+        public void storeAll(String ring, long firstSeq, List<SrsLogRecord> records) {
+        }
+
+        @Override
+        public Optional<SrsLogRecord> load(String ring, long seq) {
+            loads++;
+            return Optional.empty();
+        }
+
+        @Override
+        public SrsLogBatch readBatch(String ring, long firstSeq, int maxSize) {
+            batches++;
+            return new SrsLogBatch(new SrsLogBounds(-1L, -1L), Map.of());
         }
 
         @Override

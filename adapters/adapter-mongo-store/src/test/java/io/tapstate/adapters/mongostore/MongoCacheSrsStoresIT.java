@@ -65,6 +65,58 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void aBatchReadFailsOnAnUnreadableRecordLikeAnExactReadOfItWhileTheRecordsBeforeItStayReadable() {
+        withFixture(f -> {
+            var log = servingLog(f, ACTIVE);
+            log.storeAll(RING, 0, List.of(servedEvent(0, f), servedEvent(1, f), servedEvent(2, f)));
+            SystemCollections.SRS_EVENTS.on(f.database).updateOne(new Document("_id", MongoSrsLogStore.key(RING, 2)),
+                    new Document("$set", new Document("op", "unreadable")));
+            // A ring store reading ahead from 0 falls back on exactly this: the batch's code, and an exact read of 0.
+            assertThatThrownBy(() -> log.readBatch(RING, 0, 3)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> log.load(RING, 2)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(log.load(RING, 0)).contains(servedEvent(0, f));
+            assertThat(log.load(RING, 5)).isEmpty();
+            assertThat(log.readBatch(RING, 5, 1).records()).isEmpty();
+        });
+    }
+
+    @Test void theCheckBeforeServingAReadAheadRecordSendsNoCommandAndRefusesOnceTheBindingCloses() {
+        withFixture(f -> {
+            var open = new AtomicBoolean(true);
+            var log = servingLog(f, () -> {
+                if (!open.get()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            });
+            log.store(RING, 0, servedEvent(0, f));
+            try (var count = StoreRoundTrips.count()) {
+                log.checkActive(RING);
+                assertThat(count.roundTrips()).as("what serving a read-ahead record costs").isZero();
+                assertThat(log.load(RING, 0)).isPresent();
+                assertThat(count.roundTrips()).as("what an exact read costs, for contrast").isPositive();
+            }
+            open.set(false);
+            assertThatThrownBy(() -> log.checkActive(RING)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+        });
+    }
+
+    /** The log of a chain serving its one table, through stores that run {@code active} on every call. */
+    private static SrsLogStore servingLog(Fixture f, Runnable active) {
+        f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+        var stores = f.domain.runtimeSrs(f.scope, active);
+        var chains = stores.chains();
+        chains.requestTables(CHAIN, Set.of("orders"), f.capture);
+        chains.openEpoch(CHAIN, 0, f.capture).orElseThrow();
+        stores.models().publish(f.model(), f.capture);
+        assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+        return stores.log();
+    }
+
+    private static SrsLogRecord servedEvent(int id, Fixture f) {
+        return new SrsLogRecord("event-" + id, Op.INSERT, 1_000L + id, null, Map.of("id", id), 0, f.capture, 1);
+    }
+
     @Test void expirationCrossesMultiplePagesButStopsAtTheFirstRetainedRow() {
         withFixture(f -> {
             f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
