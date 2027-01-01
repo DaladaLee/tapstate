@@ -2,6 +2,7 @@ package io.tapstate.runtime.scheduler;
 
 import io.tapstate.core.lifecycle.FlatMetricProjection;
 import io.tapstate.core.lifecycle.FrontierStallPressure;
+import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.MetricAttributes;
 import io.tapstate.core.lifecycle.MetricFact;
 import io.tapstate.core.lifecycle.MetricPoint;
@@ -11,6 +12,8 @@ import io.tapstate.core.lifecycle.NestStateReading;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.SnapshotReading;
+import io.tapstate.core.lifecycle.SrsReadAheadInvalidation;
+import io.tapstate.core.lifecycle.SrsReadAheadReading;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.spi.store.ObservationStore;
@@ -124,8 +127,11 @@ class EveryMetricMeasuredReachesTheStoredViewTest {
     @Test void ringStoreReadingsReachTheFactsOnePointPerRingAndOnlyThere() {
         var trips = histogram(io.tapstate.core.lifecycle.HistogramBounds.SRS_LOAD_ROUND_TRIPS, 8);
         var appends = histogram(io.tapstate.core.lifecycle.HistogramBounds.SRS_APPEND_DURATION, 0.004);
+        var batchReads = histogram(HistogramBounds.SRS_READ_AHEAD_DURATION, 0.002);
+        var readAhead = new SrsReadAheadReading(40L, 99L, 30L, 2_048L,
+                Map.of(SrsReadAheadInvalidation.WRITE, 2L, SrsReadAheadInvalidation.UNREADABLE, 1L), batchReads, 512L);
         var facts = ObservationPublisher.srsStoreFacts("orders", AT, Map.of("srs.mc-1.orders",
-                new SrsStoreReading(12_500_000L, trips, appends, LOAD_BEGAN)));
+                new SrsStoreReading(12_500_000L, trips, appends, readAhead, LOAD_BEGAN)));
         var named = new HashMap<String, MetricFact>();
         facts.forEach(fact -> named.put(fact.name(), fact));
         assertThat(named.get("tapstate.pipeline.srs.store.loads").points()).singleElement().satisfies(point -> {
@@ -141,6 +147,19 @@ class EveryMetricMeasuredReachesTheStoredViewTest {
         assertThat(named.get("tapstate.pipeline.srs.store.append.duration").unit()).isEqualTo("s");
         assertThat(named.get("tapstate.pipeline.srs.store.append.duration").points()).singleElement()
                 .satisfies(point -> assertThat(point.histogram()).isEqualTo(appends));
+        assertThat(named.get("tapstate.pipeline.srs.store.read_ahead.hits").points()).singleElement()
+                .satisfies(point -> assertThat(point.value()).isEqualTo(40L));
+        assertThat(named.get("tapstate.pipeline.srs.store.read_ahead.served").points()).singleElement()
+                .satisfies(point -> assertThat(point.value()).isEqualTo(30L));
+        assertThat(named.get("tapstate.pipeline.srs.store.read_ahead.invalidations").points())
+                .extracting(point -> point.attributes().get(MetricAttributes.CAUSE) + "=" + point.value())
+                .containsExactlyInAnyOrder("write=2", "unreadable=1");
+        assertThat(named.get("tapstate.pipeline.srs.store.read_ahead.duration").points()).singleElement()
+                .satisfies(point -> assertThat(point.histogram()).isEqualTo(batchReads));
+        MetricFact held = named.get("tapstate.pipeline.srs.store.read_ahead.payload.bytes");
+        assertThat(held.type()).isEqualTo(MetricType.GAUGE);
+        assertThat(held.points()).singleElement()
+                .satisfies(point -> assertThat(point.value()).isEqualTo(512L));
         // Per ring, the flat face has no key to put them under, and says so rather than squeezing them.
         assertThat(FlatMetricProjection.of(facts, ObservationPublisher.FLAT_REDUCTIONS).dropped())
                 .containsExactlyInAnyOrderElementsOf(named.keySet());

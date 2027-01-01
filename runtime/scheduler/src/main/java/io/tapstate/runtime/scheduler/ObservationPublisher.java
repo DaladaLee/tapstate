@@ -32,6 +32,7 @@ import io.tapstate.core.lifecycle.StateCommitReading;
 import io.tapstate.core.lifecycle.StateWeightReading;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.SnapshotReading;
+import io.tapstate.core.lifecycle.SrsReadAheadReading;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.core.lifecycle.StageReading;
 import io.tapstate.core.lifecycle.TableSnapshot;
@@ -228,6 +229,14 @@ public final class ObservationPublisher {
     static final String SRS_STORE_LOAD_TIME_METRIC = "tapstate.pipeline.srs.store.load.time";
     static final String SRS_STORE_LOAD_ROUND_TRIPS_METRIC = "tapstate.pipeline.srs.store.load.round_trips";
     static final String SRS_STORE_APPEND_DURATION_METRIC = "tapstate.pipeline.srs.store.append.duration";
+    static final String SRS_READ_AHEAD_HITS_METRIC = "tapstate.pipeline.srs.store.read_ahead.hits";
+    static final String SRS_READ_AHEAD_RECORDS_METRIC = "tapstate.pipeline.srs.store.read_ahead.records";
+    static final String SRS_READ_AHEAD_SERVED_METRIC = "tapstate.pipeline.srs.store.read_ahead.served";
+    static final String SRS_READ_AHEAD_UNUSED_BYTES_METRIC =
+            "tapstate.pipeline.srs.store.read_ahead.unused.payload.bytes";
+    static final String SRS_READ_AHEAD_INVALIDATIONS_METRIC = "tapstate.pipeline.srs.store.read_ahead.invalidations";
+    static final String SRS_READ_AHEAD_DURATION_METRIC = "tapstate.pipeline.srs.store.read_ahead.duration";
+    static final String SRS_READ_AHEAD_BYTES_METRIC = "tapstate.pipeline.srs.store.read_ahead.payload.bytes";
 
     private static final String RECORD_UNIT = "{record}";
 
@@ -949,7 +958,10 @@ public final class ObservationPublisher {
         return this;
     }
 
-    /** The ring store facts, one point per ring that reported; nothing at all for a pipeline with none. */
+    /**
+     * The ring store facts, one point per ring that reported, and per ring and cause for the read-ahead
+     * invalidations; nothing at all for a pipeline with none.
+     */
     static List<MetricFact> srsStoreFacts(String pipelineId, Instant at, Map<String, SrsStoreReading> readings) {
         if (readings.isEmpty()) {
             return List.of();
@@ -958,6 +970,13 @@ public final class ObservationPublisher {
         List<MetricPoint> loadTime = new ArrayList<>();
         List<MetricPoint> loadTrips = new ArrayList<>();
         List<MetricPoint> appends = new ArrayList<>();
+        List<MetricPoint> hits = new ArrayList<>();
+        List<MetricPoint> records = new ArrayList<>();
+        List<MetricPoint> served = new ArrayList<>();
+        List<MetricPoint> unused = new ArrayList<>();
+        List<MetricPoint> invalidations = new ArrayList<>();
+        List<MetricPoint> batchReads = new ArrayList<>();
+        List<MetricPoint> held = new ArrayList<>();
         readings.forEach((ring, reading) -> {
             Map<String, String> attributes = Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId, MetricAttributes.SRS_RING, ring);
             Instant since = reading.countingSince();
@@ -965,6 +984,16 @@ public final class ObservationPublisher {
             loadTime.add(MetricPoint.accumulated(attributes, since, at, reading.loadNanos() / 1_000_000L));
             loadTrips.add(MetricPoint.distribution(attributes, since, at, reading.loadRoundTrips()));
             appends.add(MetricPoint.distribution(attributes, since, at, reading.appendDuration()));
+            SrsReadAheadReading readAhead = reading.readAhead();
+            hits.add(MetricPoint.accumulated(attributes, since, at, readAhead.hits()));
+            records.add(MetricPoint.accumulated(attributes, since, at, readAhead.records()));
+            served.add(MetricPoint.accumulated(attributes, since, at, readAhead.served()));
+            unused.add(MetricPoint.accumulated(attributes, since, at, readAhead.unusedBytes()));
+            readAhead.invalidations().forEach((cause, count) -> invalidations.add(MetricPoint.accumulated(
+                    Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId, MetricAttributes.SRS_RING, ring,
+                            MetricAttributes.CAUSE, cause.attributeValue()), since, at, count)));
+            batchReads.add(MetricPoint.distribution(attributes, since, at, readAhead.duration()));
+            held.add(MetricPoint.reading(attributes, at, readAhead.heldBytes()));
         });
         return List.of(
                 new MetricFact(SRS_STORE_LOADS_METRIC, MetricType.COUNTER, "{load}", loads),
@@ -972,7 +1001,15 @@ public final class ObservationPublisher {
                 new MetricFact(SRS_STORE_LOAD_ROUND_TRIPS_METRIC, MetricType.HISTOGRAM,
                         HistogramBounds.SRS_LOAD_ROUND_TRIPS.unit(), loadTrips),
                 new MetricFact(SRS_STORE_APPEND_DURATION_METRIC, MetricType.HISTOGRAM,
-                        HistogramBounds.SRS_APPEND_DURATION.unit(), appends));
+                        HistogramBounds.SRS_APPEND_DURATION.unit(), appends),
+                new MetricFact(SRS_READ_AHEAD_HITS_METRIC, MetricType.COUNTER, "{read}", hits),
+                new MetricFact(SRS_READ_AHEAD_RECORDS_METRIC, MetricType.COUNTER, RECORD_UNIT, records),
+                new MetricFact(SRS_READ_AHEAD_SERVED_METRIC, MetricType.COUNTER, RECORD_UNIT, served),
+                new MetricFact(SRS_READ_AHEAD_UNUSED_BYTES_METRIC, MetricType.COUNTER, "By", unused),
+                new MetricFact(SRS_READ_AHEAD_INVALIDATIONS_METRIC, MetricType.COUNTER, "{batch}", invalidations),
+                new MetricFact(SRS_READ_AHEAD_DURATION_METRIC, MetricType.HISTOGRAM,
+                        HistogramBounds.SRS_READ_AHEAD_DURATION.unit(), batchReads),
+                new MetricFact(SRS_READ_AHEAD_BYTES_METRIC, MetricType.GAUGE, "By", held));
     }
 
     /** One fact per family that reported, one point per step. */

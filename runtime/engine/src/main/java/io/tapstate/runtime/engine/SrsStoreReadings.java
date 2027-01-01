@@ -3,6 +3,7 @@ package io.tapstate.runtime.engine;
 import com.hazelcast.jet.core.metrics.JobMetrics;
 import com.hazelcast.jet.core.metrics.Measurement;
 import io.tapstate.core.lifecycle.HistogramBounds;
+import io.tapstate.core.lifecycle.SrsReadAheadReading;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 
 import java.time.Instant;
@@ -40,7 +41,8 @@ public final class SrsStoreReadings {
         byRing.forEach((ring, values) -> {
             List<Long> trips = buckets(values, SrsStoreReading.LOAD_ROUND_TRIPS, HistogramBounds.SRS_LOAD_ROUND_TRIPS);
             List<Long> appends = buckets(values, SrsStoreReading.APPEND_NANOS, HistogramBounds.SRS_APPEND_DURATION);
-            if (trips == null || appends == null || !values.keySet().containsAll(List.of(SrsStoreReading.COUNTING_SINCE,
+            SrsReadAheadReading readAhead = SrsReadAheadReading.of(values);
+            if (trips == null || appends == null || readAhead == null || !values.keySet().containsAll(List.of(SrsStoreReading.COUNTING_SINCE,
                     SrsStoreReading.LOAD_NANOS, SrsStoreReading.LOAD_ROUND_TRIPS, SrsStoreReading.APPEND_NANOS))) {
                 return;
             }
@@ -49,7 +51,7 @@ public final class SrsStoreReadings {
                             values.get(SrsStoreReading.LOAD_ROUND_TRIPS), trips),
                     HistogramBounds.SRS_APPEND_DURATION.value(total(appends),
                             values.get(SrsStoreReading.APPEND_NANOS) / 1_000_000_000.0, appends),
-                    Instant.ofEpochMilli(values.get(SrsStoreReading.COUNTING_SINCE))));
+                    readAhead, Instant.ofEpochMilli(values.get(SrsStoreReading.COUNTING_SINCE))));
         });
         return readings;
     }

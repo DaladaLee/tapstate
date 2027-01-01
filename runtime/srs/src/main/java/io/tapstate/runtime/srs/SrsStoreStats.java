@@ -19,8 +19,8 @@ import java.util.concurrent.atomic.LongAdder;
 
 /**
  * What the durable store behind each change ring has cost the partition threads of this member, per ring:
- * changes read back one at a time, and batches of appends written down. One instance per member, held by the
- * ring store factory. Counts accumulate for the member's lifetime from when a store was first bound to the
+ * changes read back from the log, batches of appends written down, and reading ahead. One instance per member,
+ * held by the ring store factory. Counts accumulate for the member's lifetime from when a store was first bound to the
  * ring here.
  *
  * <p>They leave the member as statistics of the job reading the ring, tagged with the ring, under the names
@@ -41,7 +41,7 @@ final class SrsStoreStats {
         return counts == null ? null : new SrsStoreReading(counts.loadNanos.sum(),
                 value(HistogramBounds.SRS_LOAD_ROUND_TRIPS, counts.loadRoundTrips, 1.0),
                 value(HistogramBounds.SRS_APPEND_DURATION, counts.appendDuration, 1_000_000_000.0),
-                Instant.ofEpochMilli(counts.countingSinceMillis));
+                counts.readAhead.reading(), Instant.ofEpochMilli(counts.countingSinceMillis));
     }
 
     /** Leaves {@code ring}'s reading among the statistics of the processor {@code descriptor} names. */
@@ -57,6 +57,8 @@ final class SrsStoreStats {
         context.collect(tagged, SrsStoreReading.LOAD_NANOS, ProbeLevel.INFO, ProbeUnit.NS, reading.loadNanos());
         collect(tagged, context, SrsStoreReading.LOAD_ROUND_TRIPS, reading.loadRoundTrips(), 1.0);
         collect(tagged, context, SrsStoreReading.APPEND_NANOS, reading.appendDuration(), 1_000_000_000.0);
+        reading.readAhead().measurements().forEach((name, value) ->
+                context.collect(tagged, name, ProbeLevel.INFO, ProbeUnit.COUNT, value));
     }
 
     private static void collect(MetricDescriptor tagged, MetricsCollectionContext context, String name,
@@ -82,6 +84,7 @@ final class SrsStoreStats {
         private final LongAdder loadNanos = new LongAdder();
         private final HistogramCounter loadRoundTrips = new HistogramCounter(HistogramBounds.SRS_LOAD_ROUND_TRIPS);
         private final HistogramCounter appendDuration = new HistogramCounter(HistogramBounds.SRS_APPEND_DURATION);
+        private final SrsReadAheadStats readAhead = new SrsReadAheadStats();
         private final long countingSinceMillis = System.currentTimeMillis();
 
         private Ring() {
@@ -96,6 +99,11 @@ final class SrsStoreStats {
         /** One batch of appends written down in {@code nanos}. */
         void appended(long nanos) {
             appendDuration.observe(nanos / 1_000_000_000.0, nanos);
+        }
+
+        /** What reading ahead on this ring's read backs does. */
+        SrsReadAheadStats readAhead() {
+            return readAhead;
         }
     }
 }

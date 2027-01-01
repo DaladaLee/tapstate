@@ -2,6 +2,8 @@ package io.tapstate.runtime.srs;
 
 import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.lifecycle.SrsReadAheadInvalidation;
+import io.tapstate.core.lifecycle.SrsReadAheadReading;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.SrsLogBatch;
@@ -87,6 +89,51 @@ class SrsStoreCostTest {
         assertThat(factory.stats().reading(ITEMS).loads()).isZero();
         assertThat(factory.stats().reading(ITEMS).appendDuration().count()).isOne();
         assertThat(factory.stats().reading("srs.mc-1.never")).isNull();
+    }
+
+    @Test
+    @DisplayName("reading ahead counts what it answered, what it read for nothing and why it dropped a batch")
+    void readingAheadCountsWhatItSavedAndWhatItCost() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        SrsLogRingbufferStoreFactory factory = new SrsLogRingbufferStoreFactory(log);
+        RingbufferStore<Object> store = factory.newRingbufferStore(ORDERS, new Properties());
+        store.storeAll(0L, items(0, 10));
+
+        store.load(0L);
+        store.load(1L);
+        store.load(2L);
+        store.load(2L);
+        store.storeAll(5L, items(5, 2));
+        store.load(6L);
+        log.unreadable = 12L;
+        store.load(10L);
+
+        SrsStoreReading reading = factory.stats().reading(ORDERS);
+        SrsReadAheadReading readAhead = reading.readAhead();
+        assertThat(reading.loads()).as("the misses at 0, 6 and 10").isEqualTo(3);
+        assertThat(readAhead.hits()).isEqualTo(3);
+        assertThat(List.of(readAhead.records(), readAhead.served())).as("of 1..9 and 7..9 kept, 1 and 2 were used")
+                .containsExactly(12L, 2L);
+        // Each record carries ten bytes of row payload: 3..9 dropped by the overlapping write, 7..9 by the miss at 10.
+        assertThat(readAhead.unusedBytes()).isEqualTo(100L);
+        assertThat(readAhead.invalidations()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                SrsReadAheadInvalidation.WRITE, 1L, SrsReadAheadInvalidation.UNREADABLE, 1L));
+        assertThat(readAhead.duration().count()).as("the two batch reads that succeeded").isEqualTo(2);
+        assertThat(readAhead.heldBytes()).isZero();
+
+        RingbufferStore<Object> items = factory.newRingbufferStore(ITEMS, new Properties());
+        items.storeAll(0L, items(0, 3));
+        log.unreadable = 1L;
+        items.load(0L);
+        assertThat(factory.stats().reading(ITEMS).readAhead().invalidations())
+                .as("a batch read that fails with no batch kept drops nothing")
+                .containsEntry(SrsReadAheadInvalidation.UNREADABLE, 0L);
+    }
+
+    private static Object[] items(int first, int count) {
+        Object[] items = new Object[count];
+        for (int i = 0; i < count; i++) items[i] = item(first + i);
+        return items;
     }
 
     private static SrsItem item(long ts) {

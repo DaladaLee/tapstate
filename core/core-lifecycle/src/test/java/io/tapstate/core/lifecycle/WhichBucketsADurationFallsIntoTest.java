@@ -65,7 +65,8 @@ class WhichBucketsADurationFallsIntoTest {
                         "tapstate.pipeline.state.document.bytes", "tapstate.pipeline.state.commit.bytes",
                         "tapstate.pipeline.nest.rollup.fold.duration",
                         "tapstate.pipeline.srs.store.append.duration",
-                        "tapstate.pipeline.srs.store.load.round_trips");
+                        "tapstate.pipeline.srs.store.load.round_trips",
+                        "tapstate.pipeline.srs.store.read_ahead.duration");
         assertThat(HistogramBounds.STATE_COMMIT_DURATION.unit()).isEqualTo("s");
         assertThat(HistogramBounds.STATE_COMMIT_KEYS.unit()).isEqualTo("{key}");
         assertThat(HistogramBounds.STATE_COMMIT_ROUND_TRIPS.unit()).isEqualTo("{round_trip}");
