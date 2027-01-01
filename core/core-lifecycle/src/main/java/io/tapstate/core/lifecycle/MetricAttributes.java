@@ -67,6 +67,8 @@ public final class MetricAttributes {
     public static final String OP = "op";
     public static final String CODE = "code";
     public static final String STAGE = "stage";
+    /** Why a change ring's store dropped what it read ahead; one of {@link SrsReadAheadInvalidation}. */
+    public static final String CAUSE = "cause";
     /** The marker OpenTelemetry puts on the series that absorbs what a cardinality limit turned away. */
     public static final String OVERFLOW = "otel.metric.overflow";
 
@@ -76,7 +78,8 @@ public final class MetricAttributes {
     private static final Map<String, Set<String>> CLOSED = Map.of(
             DIRECTION, DIRECTIONS,
             OP, OPS,
-            STAGE, Stage.attributeValues());
+            STAGE, Stage.attributeValues(),
+            CAUSE, SrsReadAheadInvalidation.attributeValues());
 
     private MetricAttributes() {
     }

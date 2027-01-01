@@ -94,7 +94,14 @@ public enum HistogramBounds {
      * digits, where one read transaction lands, so a read that costs a few trips more is told apart.
      */
     SRS_LOAD_ROUND_TRIPS("tapstate.pipeline.srs.store.load.round_trips", "{round_trip}", List.of(
-            1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0));
+            1.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0)),
+
+    /**
+     * How long reading one batch ahead from the durable change log took, on the partition thread whose read
+     * missed. The same range as an append: both are one store transaction.
+     */
+    SRS_READ_AHEAD_DURATION("tapstate.pipeline.srs.store.read_ahead.duration", List.of(
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0));
 
     /** The unit every duration histogram here is measured in; their bounds are in it. */
     public static final String UNIT = "s";

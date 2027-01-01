@@ -4,6 +4,7 @@ import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.lifecycle.SrsReadAheadInvalidation;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogBatch;
@@ -72,7 +73,9 @@ import java.util.Set;
  *
  * <p>A batch write and a read back from the log are each timed into the ring's {@link SrsStoreStats.Ring},
  * and a read back also counts the store round trips it cost. Both run on the partition thread, so these are
- * what the ring waits on its store; a call that throws is not counted.
+ * what the ring waits on its store; a call that throws is not counted. The ring's counts also say what
+ * reading ahead saved and cost: the reads it answered, how much of what it read was served, why kept batches
+ * were dropped, how long each batch read took and how much row payload the batch holds.
  */
 final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
@@ -90,7 +93,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
     private final SrsStoreStats.Ring stats;
     private final boolean readsAhead;
     // Touched only on the ring's partition thread.
-    /** The batch the last miss read, or null; replaced whole and never changed in place. */
+    /** The batch the last miss read, or null; replaced whole, and only which of its records were served changes. */
     private ReadAhead readAhead;
     /** The range of a batch that failed on an unreadable record, read exactly until a write lands in it. */
     private long unreadableFrom = -1L;
@@ -134,6 +137,7 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         SrsLogRecord record = held == null ? null : held.at(sequence);
         if (record != null) {
             log.checkActive(ring);
+            stats.readAhead().hit(held.serve(sequence));
             return toItem(record);
         }
         long began = System.nanoTime();
@@ -149,7 +153,9 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
 
     /** Reads a batch from {@code sequence}, keeps it in place of the last one, and returns that record. */
     private SrsLogRecord readAhead(long sequence) {
-        readAhead = null;
+        boolean replacing = readAhead != null;
+        release();
+        long began = System.nanoTime();
         SrsLogBatch batch;
         try {
             batch = log.readBatch(ring, sequence, READ_AHEAD_RECORDS);
@@ -157,12 +163,19 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
             if (!UNREADABLE_RECORD.contains(failure.code())) {
                 throw failure;
             }
+            if (replacing) {
+                stats.readAhead().invalidated(SrsReadAheadInvalidation.UNREADABLE);
+            }
             unreadableFrom = sequence;
             unreadableUntil = sequence + READ_AHEAD_RECORDS;
             return exactAfter(sequence, failure);
         }
+        stats.readAhead().read(System.nanoTime() - began);
         ReadAhead read = ReadAhead.of(sequence, batch.records());
+        read.serve(sequence);
+        stats.readAhead().unused(read.leftOutBytes, false);
         readAhead = read;
+        stats.readAhead().kept(read.prefetched(), read.heldBytes);
         return read.at(sequence);
     }
 
@@ -178,6 +191,14 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         }
     }
 
+    private void release() {
+        ReadAhead held = readAhead;
+        if (held != null) {
+            readAhead = null;
+            stats.readAhead().unused(held.unservedBytes(), true);
+        }
+    }
+
     private void written(long first, long last) {
         if (first < unreadableUntil && last >= unreadableFrom) {
             unreadableFrom = -1L;
@@ -186,6 +207,8 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         ReadAhead held = readAhead;
         if (held != null && held.overlaps(first, last)) {
             readAhead = null;
+            stats.readAhead().invalidated(SrsReadAheadInvalidation.WRITE);
+            stats.readAhead().unused(held.unservedBytes(), true);
         }
     }
 
@@ -217,31 +240,88 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
                 record.captureFence(), record.epoch(), record.rowDelta());
     }
 
-    /** Records read from {@code first} on, each at its offset from it; a record the log does not hold is null. */
-    private record ReadAhead(long first, SrsLogRecord[] records) {
+    /**
+     * Records read from {@code first} on, each at its offset from it; a record the log does not hold is null. Which
+     * have been served is marked here, on the partition thread, so what a batch read and never used is known.
+     */
+    private static final class ReadAhead {
+
+        private final long first;
+        private final SrsLogRecord[] records;
+        private final long[] bytes;
+        private final boolean[] served;
+        private final long heldBytes;
+        /** The payload read past the byte limit: read from the log, but never kept. */
+        private final long leftOutBytes;
+
+        private ReadAhead(long first, SrsLogRecord[] records, long[] bytes, long heldBytes, long leftOutBytes) {
+            this.first = first;
+            this.records = records;
+            this.bytes = bytes;
+            this.served = new boolean[records.length];
+            this.heldBytes = heldBytes;
+            this.leftOutBytes = leftOutBytes;
+        }
 
         static ReadAhead of(long first, Map<Long, SrsLogRecord> read) {
             SrsLogRecord[] records = new SrsLogRecord[READ_AHEAD_RECORDS];
+            long[] bytes = new long[READ_AHEAD_RECORDS];
             int length = 0;
-            long bytes = 0L;
+            long held = 0L;
+            long leftOut = 0L;
+            boolean full = false;
             for (int offset = 0; offset < records.length; offset++) {
                 SrsLogRecord record = read.get(first + offset);
                 if (record == null) {
                     continue;
                 }
-                bytes += PayloadBytes.ofRow(record.before()) + PayloadBytes.ofRow(record.after());
-                if (offset > 0 && bytes > READ_AHEAD_BYTES) {
-                    break;
+                long size = PayloadBytes.ofRow(record.before()) + PayloadBytes.ofRow(record.after());
+                full |= offset > 0 && held + size > READ_AHEAD_BYTES;
+                if (full) {
+                    leftOut += size;
+                    continue;
                 }
                 records[offset] = record;
+                bytes[offset] = size;
+                held += size;
                 length = offset + 1;
             }
-            return new ReadAhead(first, Arrays.copyOf(records, length));
+            return new ReadAhead(first, Arrays.copyOf(records, length), Arrays.copyOf(bytes, length), held, leftOut);
         }
 
         SrsLogRecord at(long sequence) {
             long offset = sequence - first;
             return offset >= 0 && offset < records.length ? records[(int) offset] : null;
+        }
+
+        /** Marks the record at {@code sequence} served, and says whether this was the first time. */
+        boolean serve(long sequence) {
+            if (at(sequence) == null || served[(int) (sequence - first)]) {
+                return false;
+            }
+            served[(int) (sequence - first)] = true;
+            return true;
+        }
+
+        /** The records kept besides the one this batch's read asked for. */
+        int prefetched() {
+            int kept = 0;
+            for (int offset = 1; offset < records.length; offset++) {
+                if (records[offset] != null) {
+                    kept++;
+                }
+            }
+            return kept;
+        }
+
+        long unservedBytes() {
+            long unserved = 0L;
+            for (int offset = 0; offset < records.length; offset++) {
+                if (!served[offset]) {
+                    unserved += bytes[offset];
+                }
+            }
+            return unserved;
         }
 
         boolean overlaps(long from, long through) {

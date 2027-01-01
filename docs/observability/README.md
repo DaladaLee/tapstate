@@ -134,14 +134,27 @@ full name of one change ring the pipeline reads (`srs.<chain>.<table>`).
 
 | Metric | Type | What it measures |
 |---|---|---|
-| `tapstate.pipeline.srs.store.loads` | Counter | Changes the ring read back from the durable change log one at a time |
+| `tapstate.pipeline.srs.store.loads` | Counter | Changes the ring read back from the durable change log: the reads its read-ahead batch missed |
 | `tapstate.pipeline.srs.store.load.time` | Counter | Milliseconds those reads took together |
 | `tapstate.pipeline.srs.store.load.round_trips` | Histogram | Synchronous backend commands per read |
 | `tapstate.pipeline.srs.store.append.duration` | Histogram | Seconds to write one batch of changes to the durable change log |
+| `tapstate.pipeline.srs.store.read_ahead.hits` | Counter | Reads answered from the batch read ahead, with no store call |
+| `tapstate.pipeline.srs.store.read_ahead.records` | Counter | Records kept in a batch besides the one its read asked for |
+| `tapstate.pipeline.srs.store.read_ahead.served` | Counter | Those that a later read asked for, each counted once |
+| `tapstate.pipeline.srs.store.read_ahead.unused.payload.bytes` | Counter | Row payload bytes read ahead and never served |
+| `tapstate.pipeline.srs.store.read_ahead.invalidations` | Counter | Kept batches dropped, by `cause` |
+| `tapstate.pipeline.srs.store.read_ahead.duration` | Histogram | Seconds to read one batch from the durable change log |
+| `tapstate.pipeline.srs.store.read_ahead.payload.bytes` | Gauge | Row payload bytes the ring's batch holds now |
 
-Both run on the partition thread that owns the ring, so `load.time` plus the sum of `append.duration` is how
-long that thread waited on the store; failed calls are not counted. Only the member running the ring's source
-reports, so a ring whose partition another member owns is absent rather than zero.
+All of these run on the partition thread that owns the ring, so `load.time` plus the sum of `append.duration`
+is how long that thread waited on the store; failed calls are not counted. A read that misses reads a batch
+of up to 100 records and 1 MiB of row payload from the requested sequence, only on a ring with no backup;
+`served` over `records` is the fraction of the read-ahead that was used, and `loads` minus the count of
+`read_ahead.duration` is the records read on their own. The byte metrics count logical row payload, the
+field names and values of the before and after images, not the heap a batch takes. `cause` is `write` (a
+write overlapped the batch) or `unreadable` (the batch read to replace it failed on an unreadable record, so
+the requested record was read on its own). Only the member running the ring's source reports, so a ring
+whose partition another member owns is absent rather than zero.
 
 ## Current-run initial-load display
 

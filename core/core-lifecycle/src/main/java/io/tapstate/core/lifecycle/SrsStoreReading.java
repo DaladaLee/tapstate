@@ -5,15 +5,16 @@ import java.util.Objects;
 
 /**
  * What the durable store behind one change ring has cost the partition thread that calls it, accumulated from
- * {@code countingSince}: changes read back one at a time, and batches of appends written down.
+ * {@code countingSince}: changes read back from the log, batches of appends written down, and reading ahead.
  *
  * @param loadNanos the time all reloads took together, in nanoseconds
  * @param loadRoundTrips store round trips per reload, over the registered bounds; its count is the reloads
  * @param appendDuration seconds per batch of appends, over the registered bounds
+ * @param readAhead what reading ahead on those read backs did, under the names it declares
  * @param countingSince when these counts began
  */
 public record SrsStoreReading(long loadNanos, HistogramValue loadRoundTrips, HistogramValue appendDuration,
-        Instant countingSince) {
+        SrsReadAheadReading readAhead, Instant countingSince) {
 
     // A reading crosses a job's statistics from the ring's source to the engine under these names, tagged with
     // the ring. The two ends sit in separate runtime modules, so the names they share are kept here.
@@ -28,13 +29,14 @@ public record SrsStoreReading(long loadNanos, HistogramValue loadRoundTrips, His
     public SrsStoreReading {
         Objects.requireNonNull(loadRoundTrips, "loadRoundTrips");
         Objects.requireNonNull(appendDuration, "appendDuration");
+        Objects.requireNonNull(readAhead, "readAhead");
         Objects.requireNonNull(countingSince, "countingSince");
         if (loadNanos < 0) {
             throw new IllegalArgumentException("reload time must not be negative");
         }
     }
 
-    /** How many changes were read back from the store one at a time. */
+    /** How many changes were read back from the log: the reads the read-ahead batch missed. */
     public long loads() {
         return loadRoundTrips.count();
     }

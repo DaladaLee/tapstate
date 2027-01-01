@@ -8,6 +8,8 @@ import com.hazelcast.internal.metrics.impl.MetricDescriptorImpl;
 import com.hazelcast.jet.core.metrics.JobMetrics;
 import com.hazelcast.jet.core.metrics.Measurement;
 import com.hazelcast.jet.core.metrics.MetricTags;
+import io.tapstate.core.lifecycle.SrsReadAheadInvalidation;
+import io.tapstate.core.lifecycle.SrsReadAheadReading;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.runtime.engine.SrsStoreReadings;
 import org.junit.jupiter.api.Test;
@@ -36,6 +38,12 @@ class SrsStoreStatsTest {
         stats.ring(ORDERS).loaded(9, 6_000_000L);
         stats.ring(ORDERS).appended(2_000_000L);
         stats.ring(ITEMS).appended(30_000_000L);
+        stats.ring(ORDERS).readAhead().read(3_000_000L);
+        stats.ring(ORDERS).readAhead().kept(5, 4_096L);
+        stats.ring(ORDERS).readAhead().hit(true);
+        stats.ring(ORDERS).readAhead().hit(false);
+        stats.ring(ORDERS).readAhead().unused(1_000L, false);
+        stats.ring(ORDERS).readAhead().invalidated(SrsReadAheadInvalidation.WRITE);
         Scrapes scrapes = new Scrapes();
         scrapes.leave(stats, ORDERS);
         scrapes.leave(stats, ITEMS);
@@ -49,6 +57,13 @@ class SrsStoreStatsTest {
         assertThat(readings.get(ORDERS).loadNanos()).isEqualTo(10_000_000L);
         assertThat(readings.get(ITEMS).loads()).isZero();
         assertThat(readings.get(ITEMS).appendDuration().sum()).isEqualTo(0.03);
+        SrsReadAheadReading readAhead = readings.get(ORDERS).readAhead();
+        assertThat(List.of(readAhead.hits(), readAhead.records(), readAhead.served(), readAhead.unusedBytes(),
+                readAhead.heldBytes())).containsExactly(2L, 5L, 1L, 1_000L, 4_096L);
+        assertThat(readAhead.invalidations()).containsEntry(SrsReadAheadInvalidation.WRITE, 1L)
+                .containsEntry(SrsReadAheadInvalidation.UNREADABLE, 0L);
+        assertThat(readAhead.duration().sum()).isEqualTo(0.003);
+        assertThat(readings.get(ITEMS).readAhead().hits()).isZero();
     }
 
     @Test
