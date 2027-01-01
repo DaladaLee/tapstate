@@ -673,7 +673,8 @@ class HazelcastConfiguration {
         // heterogeneous row map defeats Compact), so its stream serializer is registered for ring storage
         // and Jet cross-vertex transport alike. The per-table change rings under srs.* are the SRS's only
         // hot buffer: bounded, in memory, with no time expiry (headroom backpressure guards unread
-        // overwrites, not TTL) and no backups (single node).
+        // overwrites, not TTL) and no backups here; a clustered profile gives every ring one synchronous
+        // backup in configureClusterProtection.
         config.getSerializationConfig().addSerializerConfig(new SerializerConfig()
                 .setTypeClass(SrsItem.class)
                 .setImplementation(new SrsItemSerializer()));
@@ -787,6 +788,11 @@ class HazelcastConfiguration {
         config.getRingbufferConfigs().values().forEach(ring -> {
             if (replicated) ring.setBackupCount(Math.max(1, ring.getBackupCount()));
             ring.setSplitBrainProtectionName(ClusterMembershipGate.PROTECTION_NAME);
+            // A ring with a backup is not written only through its owner's store, so its store must not read ahead.
+            if (ring.getTotalBackupCount() > 0 && ring.getRingbufferStoreConfig().getFactoryImplementation()
+                    instanceof SrsLogRingbufferStoreFactory factory) {
+                ring.getRingbufferStoreConfig().setFactoryImplementation(factory.withoutReadAhead());
+            }
         });
         config.getMapConfigs().values().forEach(map ->
                 map.setSplitBrainProtectionName(ClusterMembershipGate.PROTECTION_NAME));

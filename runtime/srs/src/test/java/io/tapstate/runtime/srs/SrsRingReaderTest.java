@@ -3,6 +3,7 @@ package io.tapstate.runtime.srs;
 import com.hazelcast.config.Config;
 import com.hazelcast.config.InMemoryFormat;
 import com.hazelcast.config.RingbufferConfig;
+import com.hazelcast.config.RingbufferStoreConfig;
 import com.hazelcast.config.SerializerConfig;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
@@ -17,7 +18,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.ObjLongConsumer;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -37,6 +41,10 @@ class SrsRingReaderTest {
 
     @BeforeAll
     static void startMember() {
+        hz = Hazelcast.newHazelcastInstance(memberConfig());
+    }
+
+    private static Config memberConfig() {
         Config config = new Config();
         // Isolated, structurally undiscoverable single member — never merge with anything on the LAN.
         config.setClusterName("srs-reader-test-" + System.nanoTime());
@@ -53,7 +61,7 @@ class SrsRingReaderTest {
                 .setBackupCount(0));
         config.getSerializationConfig().addSerializerConfig(
                 new SerializerConfig().setImplementation(new SrsItemSerializer()).setTypeClass(SrsItem.class));
-        hz = Hazelcast.newHazelcastInstance(config);
+        return config;
     }
 
     @AfterAll
@@ -494,5 +502,56 @@ class SrsRingReaderTest {
         reader.fill((item, seq) -> sequences.add(seq), 10);
 
         assertThat(sequences).containsExactly(0L, 1L);
+    }
+
+    @Test
+    void readersOvertakenTogetherShareOneReadAheadAndEachGetsEveryChangeOnceInOrder() {
+        RecordingSrsLog log = new RecordingSrsLog();
+        Config config = memberConfig();
+        config.getRingbufferConfig("srs.*").setRingbufferStoreConfig(new RingbufferStoreConfig()
+                .setEnabled(true).setFactoryImplementation(new SrsLogRingbufferStoreFactory(log)));
+        HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
+        try {
+            String name = "srs.read-ahead.orders";
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(name));
+            for (int id = 0; id < 4; id++) ring.append(captured(id));
+            SrsRingReader first = SrsRingReader.from(ring, StartFrom.earliest(), seq -> { }, null, name, log);
+            SrsRingReader second = SrsRingReader.from(ring, StartFrom.earliest(), seq -> { }, null, name, log);
+            List<Long> firstRead = new ArrayList<>();
+            List<Long> secondRead = new ArrayList<>();
+            AtomicBoolean overtaken = new AtomicBoolean();
+            // Both pass their head check, then a full ring of appends overtakes both runs before either reads.
+            first.beforeRunRead = start -> {
+                if (overtaken.compareAndSet(false, true)) second.fill(collect(secondRead), 4);
+            };
+            second.beforeRunRead = start -> {
+                if (secondRead.isEmpty()) for (int id = 4; id < 4 + ring.capacity(); id++) ring.append(captured(id));
+            };
+
+            first.fill(collect(firstRead), 4);
+            first.fill(collect(firstRead), 16);
+            second.fill(collect(secondRead), 16);
+
+            List<Long> everything = LongStream.rangeClosed(0, ring.tailSequence()).boxed().toList();
+            assertThat(firstRead).isEqualTo(everything);
+            assertThat(secondRead).isEqualTo(everything);
+            assertThat(log.batchStarts).as("one read ahead answered both overtaken runs").containsExactly(0L);
+            assertThat(log.loadCalls).isZero();
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    /** A change carrying the original capture generation a durable reader requires. */
+    private static SrsItem captured(int id) {
+        return new SrsItem(new SourcePosition("w" + id), Op.INSERT, 1L, null, Map.of("id", id), 0L, null, 1L);
+    }
+
+    /** Collects each change's sequence after checking it is the change written there. */
+    private static ObjLongConsumer<SrsItem> collect(List<Long> into) {
+        return (item, seq) -> {
+            assertThat(item.after()).containsEntry("id", (int) seq);
+            into.add(seq);
+        };
     }
 }

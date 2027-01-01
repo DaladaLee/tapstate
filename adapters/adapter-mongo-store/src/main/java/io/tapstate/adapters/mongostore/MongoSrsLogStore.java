@@ -613,6 +613,10 @@ public final class MongoSrsLogStore implements SrsLogExpiry {
         return bounds(ring).largestSequence();
     }
 
+    @Override public void checkActive(String ring) {
+        if (models != null) models.checkActive();
+    }
+
     @Override public long trimmedThrough(String ring) {
         if (!split) return bounds(ring).trimmedThrough();
         if (models != null) models.checkActive();

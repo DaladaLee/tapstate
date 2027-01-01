@@ -4,6 +4,8 @@ import com.hazelcast.ringbuffer.RingbufferStore;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.lifecycle.SrsStoreReading;
 import io.tapstate.spi.capture.SourcePosition;
+import io.tapstate.spi.store.SrsLogBatch;
+import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.StoreRoundTrips;
@@ -123,6 +125,12 @@ class SrsStoreCostTest {
             work();
             if (refuse) throw new IllegalStateException("log refused");
             return Optional.of(new SrsLogRecord("t" + seq, Op.INSERT, seq, null, Map.of("id", seq), 0L, null, 0L));
+        }
+
+        /** A read back reads ahead, so a miss costs what reading its one record here costs. */
+        @Override
+        public SrsLogBatch readBatch(String ring, long firstSeq, int maxSize) {
+            return new SrsLogBatch(new SrsLogBounds(firstSeq, -1L), Map.of(firstSeq, load(ring, firstSeq).orElseThrow()));
         }
 
         @Override

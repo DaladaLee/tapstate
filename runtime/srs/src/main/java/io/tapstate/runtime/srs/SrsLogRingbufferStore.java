@@ -1,14 +1,22 @@
 package io.tapstate.runtime.srs;
 
 import com.hazelcast.ringbuffer.RingbufferStore;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.spi.capture.SourcePosition;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsLogBatch;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.StoreRoundTrips;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * The hook the change ring calls to write a change down, bound to one ring. It carries no logic of its
@@ -38,25 +46,71 @@ import java.util.Objects;
  * casting each item is what makes the batch path usable at all, and the batch path is the whole point:
  * the cost of writing a change down is per call, not per byte.
  *
- * <p>A batch write and a read back are each timed into the ring's {@link SrsStoreStats.Ring}, and a read back
- * also counts the store round trips it cost. Both run on the partition thread, so these are what the ring
- * waits on its store; a call that throws is not counted.
+ * <p><strong>A read back reads ahead.</strong> The ring asks for records below its head one sequence at a time,
+ * in order, so a read that misses asks the log for a batch from that sequence and keeps it: the following
+ * reads are answered from memory with no store round trip. The batch holds at most {@link #READ_AHEAD_RECORDS}
+ * records and {@link #READ_AHEAD_BYTES} of row payload, each under its exact sequence, so a missing record
+ * stays missing. A batch the log cannot read because a record in it is unreadable is not kept: the requested
+ * record is read on its own, and so is every later one in that batch's range until a write lands there, so a
+ * bad record neither blocks the ones before it nor is skipped. Any other failure of the batch read is raised.
+ *
+ * <p>A kept record stays valid only while this store is the only writer of its ring, which holds when the ring
+ * keeps no backup: the ring then lives on its partition's owner alone, a partition that moves gets a new ring
+ * and a new store on its new owner, numbering above what the log holds, and every append, the duplicate-key
+ * redo included, reaches the log through the owner's {@code store} or {@code storeAll}. Each of those drops a
+ * batch it overlaps, even when it fails, since a failed write may still have landed. A ring with a backup does
+ * not have that: the backup keeps a store of its own that no write reaches, and can be promoted again with
+ * what it read ahead as owner, so such a ring's factory builds stores that read exactly
+ * ({@link SrsLogRingbufferStoreFactory#withoutReadAhead()}). The ring calls its store only on its partition
+ * thread, for appends and read backs alike, so no write lands while a batch is being read.
+ *
+ * <p>Serving a kept record costs no round trip. The log's local {@link SrsLogStore#checkActive} check runs on
+ * every one; trim, expiry, chain isolation and a new CACHE incarnation are caught as they are for the records
+ * the ring holds in memory: the reader checks retention at the start of every batch, and its verifier checks
+ * each record it emits against the record's model and chain, within its read lease. So a record trimmed after a
+ * batch's retention check can still be served in that batch, as the ring's own copy of it can.
+ *
+ * <p>A batch write and a read back from the log are each timed into the ring's {@link SrsStoreStats.Ring},
+ * and a read back also counts the store round trips it cost. Both run on the partition thread, so these are
+ * what the ring waits on its store; a call that throws is not counted.
  */
 final class SrsLogRingbufferStore implements RingbufferStore<Object> {
+
+    /** How many records a read that misses asks the log for, starting at the requested one. */
+    static final int READ_AHEAD_RECORDS = 100;
+    /** The most row payload a batch keeps, by {@link PayloadBytes}; the requested record is always kept. */
+    static final long READ_AHEAD_BYTES = 1L << 20;
+
+    /** What a batch read fails with when one of its records cannot be read, rather than the ring or the store. */
+    private static final Set<TapstateErrorCode> UNREADABLE_RECORD =
+            Set.of(IoError.DOCUMENT_UNREADABLE, IoError.SRS_EVENT_MODEL_UNAVAILABLE);
 
     private final SrsLogStore log;
     private final String ring;
     private final SrsStoreStats.Ring stats;
+    private final boolean readsAhead;
+    // Touched only on the ring's partition thread.
+    /** The batch the last miss read, or null; replaced whole and never changed in place. */
+    private ReadAhead readAhead;
+    /** The range of a batch that failed on an unreadable record, read exactly until a write lands in it. */
+    private long unreadableFrom = -1L;
+    private long unreadableUntil = -1L;
 
-    SrsLogRingbufferStore(SrsLogStore log, String ring, SrsStoreStats.Ring stats) {
+    SrsLogRingbufferStore(SrsLogStore log, String ring, SrsStoreStats.Ring stats, boolean readsAhead) {
         this.log = Objects.requireNonNull(log, "log");
         this.ring = Objects.requireNonNull(ring, "ring");
         this.stats = Objects.requireNonNull(stats, "stats");
+        this.readsAhead = readsAhead;
     }
 
     @Override
     public void store(long sequence, Object data) {
-        log.store(ring, sequence, toRecord((SrsItem) data));
+        SrsLogRecord record = toRecord((SrsItem) data);
+        try {
+            log.store(ring, sequence, record);
+        } finally {
+            written(sequence, sequence);
+        }
     }
 
     @Override
@@ -66,21 +120,73 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
         for (Object item : items) {
             records.add(toRecord((SrsItem) item));
         }
-        log.storeAll(ring, firstItemSequence, records);
+        try {
+            log.storeAll(ring, firstItemSequence, records);
+        } finally {
+            written(firstItemSequence, firstItemSequence + items.length - 1L);
+        }
         stats.appended(System.nanoTime() - began);
     }
 
     @Override
     public Object load(long sequence) {
+        ReadAhead held = readAhead;
+        SrsLogRecord record = held == null ? null : held.at(sequence);
+        if (record != null) {
+            log.checkActive(ring);
+            return toItem(record);
+        }
         long began = System.nanoTime();
-        Object item;
         long roundTrips;
         try (StoreRoundTrips.Count count = StoreRoundTrips.count()) {
-            item = log.load(ring, sequence).map(SrsLogRingbufferStore::toItem).orElse(null);
+            record = readsAhead && (sequence < unreadableFrom || sequence >= unreadableUntil)
+                    ? readAhead(sequence) : log.load(ring, sequence).orElse(null);
             roundTrips = count.roundTrips();
         }
         stats.loaded(roundTrips, System.nanoTime() - began);
-        return item;
+        return record == null ? null : toItem(record);
+    }
+
+    /** Reads a batch from {@code sequence}, keeps it in place of the last one, and returns that record. */
+    private SrsLogRecord readAhead(long sequence) {
+        readAhead = null;
+        SrsLogBatch batch;
+        try {
+            batch = log.readBatch(ring, sequence, READ_AHEAD_RECORDS);
+        } catch (TapstateException failure) {
+            if (!UNREADABLE_RECORD.contains(failure.code())) {
+                throw failure;
+            }
+            unreadableFrom = sequence;
+            unreadableUntil = sequence + READ_AHEAD_RECORDS;
+            return exactAfter(sequence, failure);
+        }
+        ReadAhead read = ReadAhead.of(sequence, batch.records());
+        readAhead = read;
+        return read.at(sequence);
+    }
+
+    /** Reads the requested record on its own after its batch failed; a failure of its own carries the batch's. */
+    private SrsLogRecord exactAfter(long sequence, TapstateException batchFailure) {
+        try {
+            return log.load(ring, sequence).orElse(null);
+        } catch (RuntimeException exact) {
+            if (exact != batchFailure) {
+                exact.addSuppressed(batchFailure);
+            }
+            throw exact;
+        }
+    }
+
+    private void written(long first, long last) {
+        if (first < unreadableUntil && last >= unreadableFrom) {
+            unreadableFrom = -1L;
+            unreadableUntil = -1L;
+        }
+        ReadAhead held = readAhead;
+        if (held != null && held.overlaps(first, last)) {
+            readAhead = null;
+        }
     }
 
     @Override
@@ -109,5 +215,37 @@ final class SrsLogRingbufferStore implements RingbufferStore<Object> {
                 record.after(),
                 record.schemaVer(),
                 record.captureFence(), record.epoch(), record.rowDelta());
+    }
+
+    /** Records read from {@code first} on, each at its offset from it; a record the log does not hold is null. */
+    private record ReadAhead(long first, SrsLogRecord[] records) {
+
+        static ReadAhead of(long first, Map<Long, SrsLogRecord> read) {
+            SrsLogRecord[] records = new SrsLogRecord[READ_AHEAD_RECORDS];
+            int length = 0;
+            long bytes = 0L;
+            for (int offset = 0; offset < records.length; offset++) {
+                SrsLogRecord record = read.get(first + offset);
+                if (record == null) {
+                    continue;
+                }
+                bytes += PayloadBytes.ofRow(record.before()) + PayloadBytes.ofRow(record.after());
+                if (offset > 0 && bytes > READ_AHEAD_BYTES) {
+                    break;
+                }
+                records[offset] = record;
+                length = offset + 1;
+            }
+            return new ReadAhead(first, Arrays.copyOf(records, length));
+        }
+
+        SrsLogRecord at(long sequence) {
+            long offset = sequence - first;
+            return offset >= 0 && offset < records.length ? records[(int) offset] : null;
+        }
+
+        boolean overlaps(long from, long through) {
+            return from < first + records.length && through >= first;
+        }
     }
 }
