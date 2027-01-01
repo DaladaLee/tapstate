@@ -40,8 +40,11 @@ public final class SrsRingReader {
     private final String ringName;
     private final SrsLogStore log;
     private long cursor;
-    /** Runs between a run read's head check and its ring read, given the run's start; tests append there. */
-    LongConsumer beforeRunRead = start -> { };
+    /**
+     * Runs between a run read's head check and its ring read, given the run's start; tests append there. Benchmark
+     * only: by default it forces an overwrite there now and then, see {@link SrsForcedOverwrite}.
+     */
+    LongConsumer beforeRunRead = this::forceOverwrite;
 
     /**
      * A reader that begins at {@code startSeq} — the next sequence it will read. At L1 a fresh reader
@@ -362,6 +365,11 @@ public final class SrsRingReader {
         onAdvance.accept(cursor - 1);
         SrsSequenceGap.reading(ring.name(), cursor);
         return emitted;
+    }
+
+    /** Benchmark only: the default {@link #beforeRunRead}. */
+    private void forceOverwrite(long start) {
+        SrsForcedOverwrite.beforeRunRead(ring, start);
     }
 
     private int drain(ObjLongConsumer<SrsItem> out, int max, long tail) {
